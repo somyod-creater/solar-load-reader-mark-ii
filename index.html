@@ -384,11 +384,18 @@
                     <div class="upload-body">
                         <div id="pvsystDropzone" class="dropzone">
                             <span class="dropzone-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg></span>
-                            <p class="dropzone-title">ลากไฟล์ PVSyst (.csv / .pdf) หรือคลิกเลือกไฟล์ เลือกพร้อมกันได้</p>
-                            <p class="dropzone-sub"><b>Hourly CSV</b> ให้กราฟ E_Grid รายชั่วโมง · <b>PDF Report</b> เติม System Size, Inverter Limit และ PSH ให้</p>
+                            <p class="dropzone-title">ลากไฟล์ Hourly CSV (.csv / .xlsx) หรือคลิกเลือกไฟล์</p>
+                            <p class="dropzone-sub">ดึงข้อมูลการผลิต <b>E_Grid (kW)</b> รายชั่วโมงจาก Simulation จริง</p>
                             <button type="button" class="btn-browse-file" onclick="document.getElementById('pvsystFileInput').click();">☀️ คลิกเลือกไฟล์ PVSyst</button>
                         </div>
                         <input type="file" id="pvsystFileInput" multiple accept=".csv,.txt,.xlsx,.xls,.pdf" style="display: none;">
+                        <div id="pvsystReportDropzone" class="dropzone">
+                            <span class="dropzone-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><path d="M14 2v6h6M8 13h8M8 17h8"></path></svg></span>
+                            <p class="dropzone-title">ลากไฟล์ PVsyst Report (.pdf) หรือคลิกเลือกไฟล์</p>
+                            <p class="dropzone-sub">เติม <b>System Size, Inverter Limit, PSH</b> และตาราง <b>Balances</b> (GlobInc, T_Amb, EArray, PR) จากรายงาน</p>
+                            <button type="button" class="btn-browse-file" onclick="document.getElementById('pvsystReportInput').click();">📄 คลิกเลือก PDF Report</button>
+                        </div>
+                        <input type="file" id="pvsystReportInput" accept=".pdf" style="display: none;">
                         <div>
                             <!-- background/color/border are toggled by app.js (updatePVSystUI) -->
                             <div id="pvsystStatus" class="status-box"
@@ -692,11 +699,12 @@
                 </div>
                 <p class="legend-note">
                     <b>Legends:</b><br>
-                    GlobInc: Global incident irradiation in coll. plane (from PVGIS)<br>
-                    T_Amb: Ambient Temperature (from PVGIS)<br>
-                    EArray: Effective energy at the output of the array (Calculated via PR before clipping)<br>
-                    E_Grid: Energy injected into grid (Calculated with Clipping/Inverter limit)<br>
-                    PR: Performance Ratio
+                    GlobInc: Global incident irradiation in coll. plane<br>
+                    T_Amb: Ambient Temperature<br>
+                    EArray: Effective energy at the output of the array<br>
+                    E_Grid: Energy injected into grid<br>
+                    PR: Performance Ratio<br>
+                    โหมด PVSyst ใช้ค่าจาก PDF Report ถ้ายังไม่ได้ใส่จะแสดง —
                 </p>
             </div>
 

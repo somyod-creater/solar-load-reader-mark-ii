@@ -1014,6 +1014,12 @@
             tbody.innerHTML = '';
 
             const isUsingPVSyst = (activeSolarSource === 'pvsyst' && importedPVSystData);
+            // A CSV has no irradiance, temperature or array energy. Those come from the
+            // report's own table; without one they stay blank, because any figure put there
+            // would be invented. A report that disagrees with the CSV is not used either.
+            const reportTable = (isUsingPVSyst && importedPVSystReport && !pvsystReportMismatch())
+                ? importedPVSystReport.monthly : null;
+            const cell = (v, digits) => v == null ? '—' : v.toFixed(digits);
             // Ideal model: every day is identical, so a month is just its day count.
             const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
             const idealDcDay = solarDailyKwh(kwp);
@@ -1031,12 +1037,14 @@
                 let globIncKWh, tAmbAvg, eArrayMWh, eGridMWh, pr;
                 if (isUsingPVSyst && importedPVSystData.monthlySummary && importedPVSystData.monthlySummary[i]) {
                     const mData = importedPVSystData.monthlySummary[i];
-                    eGridMWh = mData.eGridMWh;
-                    pr = mData.avgPR > 0 ? mData.avgPR : 0.82;
-                    globIncKWh = PSH * 30;
-                    tAmbAvg = 30.0;
-                    eArrayMWh = pr > 0 ? (eGridMWh / pr) : eGridMWh;
-                    if (pr > 0) { prSum += pr; prCount++; }
+                    const row = reportTable ? reportTable.months[i] : null;
+                    eGridMWh = row ? row.eGridKwh / 1000 : mData.eGridMWh;
+                    // A CSV exported with its PR column still has a real monthly PR.
+                    pr = row ? row.pr : (mData.avgPR > 0 ? mData.avgPR : null);
+                    globIncKWh = row ? row.globInc : null;
+                    tAmbAvg = row ? row.tAmb : null;
+                    eArrayMWh = row ? row.eArrayKwh / 1000 : null;
+                    if (pr != null) { prSum += pr; prCount++; }
                 } else {
                     // PSH already nets out the losses, so EArray is the ideal DC energy and
                     // the only thing separating it from E_Grid is inverter clipping. PR is
@@ -1050,39 +1058,47 @@
                     prSum += pr; prCount++;
                 }
 
-                totalGlobInc += globIncKWh;
+                totalGlobInc += globIncKWh || 0;
                 if (tAmbAvg != null) { tAmbSum += tAmbAvg; tAmbCount++; }
-                totalEArrayMWh += eArrayMWh;
+                totalEArrayMWh += eArrayMWh || 0;
                 totalEGridMWh += eGridMWh;
 
                 const tr = document.createElement('tr');
                 tr.innerHTML = `
                     <td>${months[i]}</td>
-                    <td>${globIncKWh.toFixed(1)}</td>
-                    <td>${tAmbAvg == null ? '—' : tAmbAvg.toFixed(2)}</td>
-                    <td>${eArrayMWh.toFixed(2)}</td>
-                    <td>${eGridMWh.toFixed(2)}</td>
-                    <td>${pr.toFixed(3)}</td>
+                    <td>${cell(globIncKWh, 1)}</td>
+                    <td>${cell(tAmbAvg, 2)}</td>
+                    <td>${cell(eArrayMWh, 2)}</td>
+                    <td>${cell(eGridMWh, 2)}</td>
+                    <td>${cell(pr, 3)}</td>
                 `;
                 tbody.appendChild(tr);
             }
 
-            const overallPR = (isUsingPVSyst && prCount > 0 && totalGlobInc > 0 && kwp > 0)
-                ? (totalEGridMWh * 1000) / (totalGlobInc * kwp)
-                : (totalEArrayMWh > 0 ? totalEGridMWh / totalEArrayMWh : 1.0);
-            const finalEGridYear = isUsingPVSyst ? importedPVSystData.annualTotalMWh : totalEGridMWh;
-            const finalEArrayYear = totalEArrayMWh;
-            const yearTAmb = tAmbCount > 0 ? (tAmbSum / tAmbCount) : null;
+            // In PVSyst mode the year comes as the report prints it, not re-derived from months.
+            const reportYear = reportTable ? reportTable.year : null;
+            let yearGlobInc = totalGlobInc;
+            let yearTAmb = tAmbCount > 0 ? (tAmbSum / tAmbCount) : null;
+            let finalEArrayYear = totalEArrayMWh;
+            let finalEGridYear = totalEGridMWh;
+            let overallPR = totalEArrayMWh > 0 ? totalEGridMWh / totalEArrayMWh : 1.0;
+            if (isUsingPVSyst) {
+                yearGlobInc = reportYear ? reportYear.globInc : null;
+                yearTAmb = reportYear ? reportYear.tAmb : null;
+                finalEArrayYear = reportYear ? reportYear.eArrayKwh / 1000 : null;
+                finalEGridYear = reportYear ? reportYear.eGridKwh / 1000 : importedPVSystData.annualTotalMWh;
+                overallPR = reportYear ? reportYear.pr : (prCount > 0 ? prSum / prCount : null);
+            }
 
             const trTotal = document.createElement('tr');
             trTotal.className = 'total-row';
             trTotal.innerHTML = `
                 <td>Year</td>
-                <td>${totalGlobInc.toFixed(1)}</td>
-                <td>${yearTAmb == null ? '—' : yearTAmb.toFixed(2)}</td>
-                <td>${finalEArrayYear.toFixed(2)}</td>
-                <td>${finalEGridYear.toFixed(2)}</td>
-                <td>${overallPR.toFixed(3)}</td>
+                <td>${cell(yearGlobInc, 1)}</td>
+                <td>${cell(yearTAmb, 2)}</td>
+                <td>${cell(finalEArrayYear, 2)}</td>
+                <td>${cell(finalEGridYear, 2)}</td>
+                <td>${cell(overallPR, 3)}</td>
             `;
             tbody.appendChild(trTotal);
         }
@@ -2107,6 +2123,31 @@
             });
         }
 
+        // The report has its own dropzone, because it fills different things from the CSV.
+        (function wirePVSystReportDropzone() {
+            const dz = document.getElementById('pvsystReportDropzone');
+            const input = document.getElementById('pvsystReportInput');
+            if (!dz || !input) return;
+            dz.addEventListener('click', (e) => {
+                if (e.target.tagName && e.target.tagName.toLowerCase() === 'button') return;
+                input.click();
+            });
+            dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
+            dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+            dz.addEventListener('drop', (e) => {
+                e.preventDefault();
+                dz.classList.remove('dragover');
+                if (e.dataTransfer.files.length > 0) handlePVSystUpload(Array.from(e.dataTransfer.files));
+            });
+            input.addEventListener('click', (e) => e.stopPropagation());
+            input.addEventListener('change', (e) => {
+                if (e.target.files.length > 0) {
+                    handlePVSystUpload(Array.from(e.target.files));
+                    input.value = '';
+                }
+            });
+        })();
+
         function parsePVSystContent(textOrBuffer, fileName) {
             let text = '';
             if (typeof textOrBuffer === 'string') {
@@ -2329,9 +2370,10 @@
         // The hourly CSV holds only date and E_Grid. System size and inverter power are not
         // in it as figures, only in a free-text variant name, so they come from the report.
         // pdf.js is loaded on the first PDF rather than with the page: most sessions never
-        // need it. Page 2 carries the summary and page 3 the module rating.
+        // need it. The summary is on page 2, but the monthly table moves with the report's
+        // length, so every page is read.
         const PDFJS_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/';
-        const PVSYST_REPORT_PAGES = 3;
+        const PVSYST_REPORT_MAX_PAGES = 60;
         // kWh/kWp/year. The four real Thai reports this was checked on ran 1,371 to 1,412.
         const PVSYST_TYPICAL_YIELD = 1400;
         let pdfJsLoading = null;
@@ -2377,6 +2419,40 @@
             return lines.join('\n');
         }
 
+        const PVSYST_MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+            'August', 'September', 'October', 'November', 'December'];
+
+        // The "Balances and main results" table. Columns are found by name, and the energy
+        // unit is read from the unit row because PVsyst scales it to MWh on larger systems.
+        function parsePVSystMonthlyTable(text) {
+            const start = text.indexOf('Balances and main results');
+            if (start < 0) return null;
+            const lines = text.slice(start).split('\n');
+            const cols = (lines[1] || '').trim().split(/\s+/);
+            const units = (lines[2] || '').trim().split(/\s+/);
+            const at = name => cols.indexOf(name);
+            if (['GlobInc', 'T_Amb', 'EArray', 'E_Grid', 'PR'].some(name => at(name) < 0)) return null;
+            const kwh = (values, name) => values[at(name)] * (units[at(name)] === 'MWh' ? 1000 : 1);
+
+            const rows = {};
+            lines.slice(3, 20).forEach(line => {
+                const parts = line.trim().split(/\s+/);
+                if (parts.length !== cols.length + 1) return;
+                const values = parts.slice(1).map(Number);
+                if (values.some(isNaN)) return;
+                rows[parts[0]] = {
+                    globInc: values[at('GlobInc')],
+                    tAmb: values[at('T_Amb')],
+                    eArrayKwh: kwh(values, 'EArray'),
+                    eGridKwh: kwh(values, 'E_Grid'),
+                    pr: values[at('PR')]
+                };
+            });
+            const months = PVSYST_MONTH_NAMES.map(name => rows[name]);
+            if (months.some(m => !m) || !rows.Year) return null;
+            return { months, year: rows.Year };
+        }
+
         function parsePVSystReportText(text) {
             if (!/PVsyst/i.test(text)) return null;
             const num = s => parseFloat(String(s).replace(/,/g, ''));
@@ -2410,6 +2486,7 @@
                 inverterKw,
                 specificYield: specific ? num(specific[1]) : null,
                 performanceRatio: pr ? num(pr[1]) : null,
+                monthly: parsePVSystMonthlyTable(text),
                 producedKwh: scaled(summary.match(/Produced Energy\s+([\d.,]+)\s*([kMG])Wh\/year/), null)
             };
         }
@@ -2444,6 +2521,22 @@
             };
         }
 
+        // Report and CSV are exported separately, so they can come from different variants.
+        // The names decide it: two revisions of one site can sit only 2% apart in energy, and
+        // their file names need not match. Energy is the check for when a name is missing or
+        // was left unchanged. A long name can wrap in the PDF, so one may be a prefix of the other.
+        function pvsystReportMismatch() {
+            const report = importedPVSystReport;
+            if (!report || !importedPVSystData) return false;
+            const clean = v => String(v || '').replace(/\s+/g, ' ').trim();
+            const inReport = clean(report.variant);
+            const inCsv = clean(importedPVSystData.meta && importedPVSystData.meta.variant);
+            if (inReport && inCsv && !inReport.startsWith(inCsv) && !inCsv.startsWith(inReport)) return true;
+            if (!report.producedKwh) return false;
+            const csvKwh = importedPVSystData.annualTotalMWh * 1000;
+            return Math.abs(csvKwh - report.producedKwh) / report.producedKwh > 0.03;
+        }
+
         function renderPVSystReportStatus(errorText) {
             const el = document.getElementById('pvsystReportStatus');
             if (!el) return;
@@ -2460,14 +2553,10 @@
                     (report.performanceRatio ? ` · PR ${report.performanceRatio}%` : '');
                 if (!importedPVSystData) {
                     text += ' — ยังต้องใช้ไฟล์ Hourly CSV สำหรับกราฟกำลังผลิตรายชั่วโมง';
-                } else if (report.producedKwh) {
-                    // Report and CSV are exported separately, so they can come from different variants.
-                    const csvKwh = importedPVSystData.annualTotalMWh * 1000;
-                    if (Math.abs(csvKwh - report.producedKwh) / report.producedKwh > 0.03) {
-                        warn = true;
-                        text += ` — ⚠️ พลังงานต่อปีไม่ตรงกัน: Report ${Math.round(report.producedKwh).toLocaleString()} kWh, ` +
-                            `CSV ${Math.round(csvKwh).toLocaleString()} kWh อาจคนละ Variant`;
-                    }
+                } else if (pvsystReportMismatch()) {
+                    warn = true;
+                    text += ` — ⚠️ Report กับ CSV คนละ Variant จึงไม่ใช้ตาราง Balances: ` +
+                        `Report "${report.variant || '?'}" / CSV "${importedPVSystData.meta.variant || '?'}"`;
                 }
             } else if (importedPVSystData) {
                 const estimate = estimatePVSystSizing(importedPVSystData);
@@ -2484,7 +2573,7 @@
         async function importPVSystReport(file) {
             try {
                 renderPVSystReportStatus(`⏳ กำลังอ่าน ${file.name}...`);
-                const text = await readPdfText(await file.arrayBuffer(), PVSYST_REPORT_PAGES);
+                const text = await readPdfText(await file.arrayBuffer(), PVSYST_REPORT_MAX_PAGES);
                 const report = parsePVSystReportText(text);
                 if (!report) {
                     renderPVSystReportStatus(`❌ ไม่พบ Pnom total และ Total power ใน ${file.name} กรุณาใช้ไฟล์ PVsyst Simulation Report`);
