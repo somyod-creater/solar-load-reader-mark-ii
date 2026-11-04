@@ -2761,21 +2761,45 @@
             return isNaN(d.getTime()) ? null : d;
         }
 
+        // The same report also comes as an ".xls" that is really a web page opening with
+        // a <meta> tag. SheetJS only recognises HTML by an opening <html> or <table>, so
+        // it reads this one as delimited text and hands back the page source, split at
+        // every semicolon of its stylesheet. Reading the table with the browser's own
+        // parser gives the same rows the Excel edition has. Each cell is expanded by its
+        // colspan so the readings stay under their RATE A / B / C headings.
+        function peaHtmlReportGrid(bytes) {
+            const head = new TextDecoder('utf-8').decode(bytes.subarray(0, 64));
+            if (!/^\s*<meta\b/i.test(head)) return null;
+            const html = new TextDecoder('utf-8').decode(bytes);
+            const doc = new DOMParser().parseFromString(html, 'text/html');
+            return Array.from(doc.querySelectorAll('tr')).map(tr => {
+                const row = [];
+                Array.from(tr.cells).forEach(td => {
+                    row.push(td.textContent.trim() || null);
+                    for (let i = 1; i < td.colSpan; i++) row.push(null);
+                });
+                return row;
+            });
+        }
+
         function convertPeaAmiGrid(grid) {
             if (!grid || grid.length < 2) return null;
 
-            // Both halves of the signature are required. The Thai word for "time" on its
-            // own would be far too easy to hit by accident in some other export.
+            // Both halves of the signature are required: the rate columns, and a time
+            // column named in Thai or - in the HTML edition, which leaves that heading
+            // blank - already holding a meter timestamp on the very next row. Either
+            // one alone would be far too easy to hit by accident in some other export.
             let headerRow = -1, timeCol = -1;
             const rateCols = [];
             for (let r = 0; r < Math.min(grid.length, 60); r++) {
                 if (!grid[r]) continue;
                 const cells = grid[r].map(c => String(c == null ? '' : c).trim());
-                const t = cells.indexOf('เวลา');
-                if (t < 0) continue;
                 const rates = [];
                 cells.forEach((c, i) => { if (PEA_RATE_RE.test(c)) rates.push(i); });
                 if (rates.length < 2) continue;
+                let t = cells.indexOf('เวลา');
+                if (t < 0) t = (grid[r + 1] || []).findIndex(v => peaAmiTimestamp(v));
+                if (t < 0) continue;
                 headerRow = r; timeCol = t; rateCols.push.apply(rateCols, rates);
                 break;
             }
@@ -2850,12 +2874,16 @@
                         // serial, and that conversion lands about 4 s late (12:30:01 reads back
                         // as 12:30:05). With 1-minute data that is enough to drop a reading into
                         // the neighbouring minute, which skews the per-minute averaged profile.
-                        const workbook = XLSX.read(new Uint8Array(arrayBuffer), { type: 'array', cellDates: true });
-                        const firstSheetName = workbook.SheetNames[0];
-                        const sheet = workbook.Sheets[firstSheetName];
+                        const bytes = new Uint8Array(arrayBuffer);
+                        let grid = peaHtmlReportGrid(bytes);
+                        if (!grid) {
+                            const workbook = XLSX.read(bytes, { type: 'array', cellDates: true });
+                            const firstSheetName = workbook.SheetNames[0];
+                            const sheet = workbook.Sheets[firstSheetName];
 
-                        // Convert sheet to 2D array
-                        let grid = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: null });
+                            // Convert sheet to 2D array
+                            grid = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: null });
+                        }
 
                         // Only the dedicated current-file dropzone converts Amp to kW.
                         // The normal load path never guesses at it, so a kW file whose
