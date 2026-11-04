@@ -609,6 +609,7 @@
                     directKwh: directKwh * perYear,
                     directBaht: directBaht * perYear,
                     dischargeKwh: dischargeKwh * perYear,
+                    gridChargeKwh: result.grid_charge_kwh * perYear,
                     batteryBaht: (dischargeBaht - result.grid_charge_kwh * rateOffPeak) * perYear,
                     demandBaht: cutKw * demandRate * perYear,
                     peakKw,
@@ -640,6 +641,7 @@
                 stepMinutes: Math.round(step * 60),
                 days,
                 surplusDays: Array.from(dayOver.values()).filter(v => v > 0).length,
+                genKwh: genKwh * perYear,
                 pct: solarOnly.curtailedPct,
                 weekdayPct: pct(weekday),
                 weekendPct: pct(weekend),
@@ -934,6 +936,20 @@
             const peakTimeNoBat = times[peakIdxNoBat];
             let curtailed_no_bat_pct = total_solar_kwh_day > 0 ? (curtailed_no_bat / total_solar_kwh_day) * 100 : 0;
 
+            // The curves are the average day, but the figures printed on them are the year's,
+            // per day, so every chart and Finance state the same result.
+            const shareOfYear = kwh => yearSim ? (kwh / yearSim.genKwh) * 100 : 0;
+            const label_waste = yearSolar ? yearSolar.curtailedKwh / 365 : curtailed_no_bat;
+            const label_waste_pct = yearSolar ? yearSolar.curtailedPct : curtailed_no_bat_pct;
+            const label_waste_bat = yearBat ? yearBat.curtailedKwh / 365 : curtailed_bat;
+            const label_waste_bat_pct = yearBat ? yearBat.curtailedPct : curtailed_bat_pct;
+            const label_direct = yearBat ? yearBat.directKwh / 365 : direct_consumed_day;
+            const label_direct_pct = yearBat ? shareOfYear(yearBat.directKwh) : direct_solar_pct;
+            const label_solar_charge = yearBat ? (yearBat.selfKwh - yearBat.directKwh) / 365 : solar_charge_kwh_day;
+            const label_solar_charge_pct = yearBat ? shareOfYear(yearBat.selfKwh - yearBat.directKwh) : solar_charge_pct;
+            const label_grid_charge = yearBat ? yearBat.gridChargeKwh / 365 : grid_charge_kwh_day;
+            const label_discharge = yearBat ? yearBat.dischargeKwh / 365 : bess_discharge_kwh_day;
+
             // Chart 4 Annotations
             const maxBessCharge = arrayMax(bess_charge_curve);
             const peakIdxBess = bess_charge_curve.indexOf(maxBessCharge);
@@ -941,12 +957,16 @@
 
             const showDesignedSolar = !!isUsingPVSyst || kwp > 0;
 
+            // A CSV has no system size, so its kWp is the estimate and the labels say so.
+            const kwpEstimated = !!importedPVSystData && !importedPVSystReport && activeSolarSource !== 'formula';
+            const kwpLabel = `${kwpEstimated ? '≈ ' : ''}${kwp.toLocaleString('en-US')} kWp`;
+
             // Chart 1 restyle based on activeSolarSource: 'formula' | 'pvsyst' | 'compare'
             if (activeSolarSource === 'compare' && importedPVSystData && pvsyst_curve) {
                 // Primary trace: PVSyst simulation
                 Plotly.restyle('chart1', {
                     'y': [pvsyst_curve],
-                    'name': [`<b>☀️ PVSyst E_Grid (${importedPVSystData.peakPowerKw} kW peak)</b>`],
+                    'name': [`<b>☀️ PVSyst E_Grid (${kwpLabel})</b>`],
                     'line': [{ shape: 'spline', color: '#f59e0b', width: 3, dash: 'solid' }],
                     'fill': ['tozeroy'],
                     'fillcolor': ['rgba(245, 158, 11, 0.20)'],
@@ -966,7 +986,7 @@
             } else if (activeSolarSource === 'pvsyst' && importedPVSystData && pvsyst_curve) {
                 Plotly.restyle('chart1', {
                     'y': [solar_curve],
-                    'name': [`<b>☀️ Solar Gen (PVSyst E_Grid - Peak ${importedPVSystData.peakPowerKw} kW)</b>`],
+                    'name': [`<b>☀️ Solar Gen (PVSyst E_Grid - ${kwpLabel})</b>`],
                     'line': [{ shape: 'spline', color: '#f59e0b', width: 3, dash: 'solid' }],
                     'fill': ['tozeroy'],
                     'fillcolor': ['rgba(245, 158, 11, 0.25)'],
@@ -999,9 +1019,9 @@
             if (c1cap) {
                 let sourceDesc = '';
                 if (activeSolarSource === 'pvsyst' && importedPVSystData) {
-                    sourceDesc = `<b style="color:#d97706;">☀️ แหล่งข้อมูล Solar: ข้อมูลจำลองจริง PVSyst (E_Grid)</b> · กำลังผลิตสูงสุด ${importedPVSystData.peakPowerKw.toLocaleString()} kW · ผลิตรวม ${importedPVSystData.annualTotalMWh.toLocaleString()} MWh/ปี (เฉลี่ย ${importedPVSystData.avgDailyKwh.toLocaleString()} kWh/วัน)`;
+                    sourceDesc = `<b style="color:#d97706;">☀️ แหล่งข้อมูล Solar: ข้อมูลจำลองจริง PVSyst (E_Grid)</b> · ขนาดติดตั้ง ${kwpLabel} · ผลิตรวม ${importedPVSystData.annualTotalMWh.toLocaleString()} MWh/ปี (เฉลี่ย ${importedPVSystData.avgDailyKwh.toLocaleString()} kWh/วัน)`;
                 } else if (activeSolarSource === 'compare' && importedPVSystData) {
-                    sourceDesc = `<b style="color:#7c3aed;">🔀 โหมดเปรียบเทียบ:</b> เส้นทึบสีส้ม = <b style="color:#d97706;">PVSyst Simulation E_Grid</b> (${importedPVSystData.peakPowerKw.toLocaleString()} kW peak) เทียบกับ เส้นประสีม่วง = <b style="color:#7c3aed;">สูตรอุดมคติ</b> (${kwp} kWp)`;
+                    sourceDesc = `<b style="color:#7c3aed;">🔀 โหมดเปรียบเทียบ:</b> เส้นทึบสีส้ม = <b style="color:#d97706;">PVSyst Simulation E_Grid</b> (${kwpLabel}) เทียบกับ เส้นประสีม่วง = <b style="color:#7c3aed;">สูตรอุดมคติ</b> (${kwp} kWp)`;
                 } else {
                     sourceDesc = `<b style="color:#0284c7;">⚙️ แหล่งข้อมูล Solar: สูตรอุดมคติ</b> · ${kwp} kWp · ยอดพีค ${(kwp * getSolarPeakRatio()).toFixed(0)} kW · PSH ${getSolarPSH()} ชม./วัน → ${solarDailyKwh(kwp).toFixed(0)} kWh/วัน`;
                 }
@@ -1048,8 +1068,6 @@
                 });
             }
             setPeakAnnotations('chart1', chart1Anns);
-            // A CSV has no system size, so its kWp is the estimate and the title says so.
-            const kwpEstimated = !!importedPVSystData && !importedPVSystReport && activeSolarSource !== 'formula';
             Plotly.relayout('chart1', { title: chart1Title(showDesignedSolar ? kwp : 0, kwpEstimated) });
 
             // Update Chart 3 (Solar Only)
@@ -1095,13 +1113,13 @@
                 annotations: [
                     ...(maxCharge > 0.1 ? [{
                         x: times[iCharge], y: maxCharge, xref: 'x', yref: 'y',
-                        text: `🟢 <b>BESS Charge</b> Peak ${maxCharge.toFixed(0)} kW<br>☀️ Solar ${solar_charge_kwh_day.toFixed(0)}${grid_charge_kwh_day > 0.1 ? ` + 🔌 Grid ${grid_charge_kwh_day.toFixed(0)}` : ''} = Total <b>${total_charge_kwh_day.toFixed(0)} kWh/Day</b>`,
+                        text: `🟢 <b>BESS Charge</b> Peak ${maxCharge.toFixed(0)} kW<br>☀️ Solar ${label_solar_charge.toFixed(0)}${label_grid_charge > 0.1 ? ` + 🔌 Grid ${label_grid_charge.toFixed(0)}` : ''} = Total <b>${(label_solar_charge + label_grid_charge).toFixed(0)} kWh/Day</b>`,
                         showarrow: true, arrowhead: 2, arrowcolor: '#4caf50', ax: 0, ay: -40,
                         bgcolor: 'rgba(235,255,235,0.95)', bordercolor: '#4caf50', borderwidth: 1, font: { size: 11, color: '#2e7d32' }
                     }] : []),
                     ...(maxDischarge > 0.1 ? [{
                         x: times[iDisch], y: -maxDischarge, xref: 'x', yref: 'y',
-                        text: `🔴 <b>BESS Discharge</b> ⏱ ${dischWindow}<br>Peak ${maxDischarge.toFixed(0)} kW · Total <b>${bess_discharge_kwh_day.toFixed(0)} kWh/Day</b> · DOD <b>${dod_pct.toFixed(0)}%</b>/${dod}%`,
+                        text: `🔴 <b>BESS Discharge</b> ⏱ ${dischWindow}<br>Peak ${maxDischarge.toFixed(0)} kW · Total <b>${label_discharge.toFixed(0)} kWh/Day</b> · DOD <b>${dod_pct.toFixed(0)}%</b>/${dod}%`,
                         showarrow: true, arrowhead: 2, arrowcolor: '#e91e63', ax: 0, ay: 55,
                         bgcolor: 'rgba(255,235,240,0.95)', bordercolor: '#e91e63', borderwidth: 1, font: { size: 11, color: '#c2185b' }
                     }] : [])
@@ -1118,8 +1136,8 @@
                     ...(curtailed_no_bat > 0 ? [{
                         x: peakTimeNoBat, y: solar_curve[peakIdxNoBat],
                         xref: 'x', yref: 'y',
-                        text: `⚡ Wasted Solar (Average Day)<br><b>${curtailed_no_bat.toFixed(1)} kWh/Day</b><br><b>${curtailed_no_bat_pct.toFixed(1)}% of generated</b>`,
-                        showarrow: true, arrowhead: 2, arrowcolor: '#e53935', ax: 60, ay: -60,
+                        text: `⚡ Wasted Solar (${yearSolar ? 'Annual' : 'Average Day'})<br><b>${label_waste.toFixed(1)} kWh/Day</b><br><b>${label_waste_pct.toFixed(1)}% of generated</b>`,
+                        showarrow: true, arrowhead: 2, arrowcolor: '#e53935', ax: -90, ay: -70,
                         bgcolor: 'rgba(255,235,235,0.9)', bordercolor: '#e53935', borderwidth: 1, font: { size: 13, color: '#c62828' }
                     }] : []),
                     peakAnn(times, net_curve_no_bat, 'Grid Peak', '#ff6d00', 35)
@@ -1151,7 +1169,7 @@
                     ...((batCap > 0 && solar_charge_kwh_day > 0.1) ? [{
                         x: peakTimeBess, y: solar_actual_bat[peakIdxBess] * 0.6,
                         xref: 'x', yref: 'y',
-                        text: `🟢 <b>BESS Charge from Solar</b><br>⚡ Total <b>${solar_charge_kwh_day.toFixed(0)} kWh/Day</b><br><b>${solar_charge_pct.toFixed(1)}%</b> of generated solar`,
+                        text: `🟢 <b>BESS Charge from Solar</b><br>⚡ Total <b>${label_solar_charge.toFixed(0)} kWh/Day</b><br><b>${label_solar_charge_pct.toFixed(1)}%</b> of generated solar`,
                         showarrow: true, arrowhead: 2, arrowcolor: '#4caf50', ax: -55, ay: -30,
                         bgcolor: 'rgba(235,255,235,0.92)', bordercolor: '#4caf50', borderwidth: 1, font: { size: 11, color: '#2e7d32' }
                     }] : []),
@@ -1159,24 +1177,27 @@
                     ...((batCap > 0 && grid_charge_kwh_day > 0.1 && gridChargeIdx >= 0) ? [{
                         x: times[gridChargeIdx], y: Math.max(load_curve[gridChargeIdx], gridChargeMax),
                         xref: 'x', yref: 'y',
-                        text: `🔌 <b>Grid Charge (Off-Peak)</b><br>⚡ Total <b>${grid_charge_kwh_day.toFixed(0)} kWh/Day</b><br>@ ${rate_off_peak.toFixed(2)} ฿/kWh`,
+                        text: `🔌 <b>Grid Charge (Off-Peak)</b><br>⚡ Total <b>${label_grid_charge.toFixed(0)} kWh/Day</b><br>@ ${rate_off_peak.toFixed(2)} ฿/kWh`,
                         showarrow: true, arrowhead: 2, arrowcolor: '#8e24aa', ax: 0, ay: -50,
                         bgcolor: 'rgba(243,229,245,0.95)', bordercolor: '#8e24aa', borderwidth: 1, font: { size: 11, color: '#6a1b9a' }
                     }] : []),
                     // ⚡ curtailment — wasted solar when battery is full & solar > load
-                    ...(maxCurtailBat > 0.1 ? [{
-                        x: times[iCurtailBat], y: solar_actual_bat[iCurtailBat],
-                        xref: 'x', yref: 'y',
-                        text: `⚡ <b>Wasted Solar</b> (Full Battery · Average Day)<br>Total <b>${curtailed_bat.toFixed(0)} kWh/Day</b><br><b>${curtailed_bat_pct.toFixed(1)}%</b> of generated solar`,
-                        showarrow: true, arrowhead: 2, arrowcolor: '#e53935', ax: 0, ay: -45,
+                    // On the average day the battery can take all the surplus while the year still
+                    // spills, and then there is no point on the curve, so the box sits in the corner.
+                    ...(label_waste_bat > 0.1 ? [{
+                        ...(maxCurtailBat > 0.1
+                            ? { x: times[iCurtailBat], y: solar_actual_bat[iCurtailBat], xref: 'x', yref: 'y' }
+                            : { x: 0.02, y: 0.95, xref: 'paper', yref: 'paper', xanchor: 'left' }),
+                        text: `⚡ <b>Wasted Solar</b> (Full Battery · ${yearBat ? 'Annual' : 'Average Day'})<br>Total <b>${label_waste_bat.toFixed(0)} kWh/Day</b><br><b>${label_waste_bat_pct.toFixed(1)}%</b> of generated solar`,
+                        showarrow: maxCurtailBat > 0.1, arrowhead: 2, arrowcolor: '#e53935', ax: 0, ay: -45,
                         bgcolor: 'rgba(255,235,235,0.95)', bordercolor: '#e53935', borderwidth: 1, font: { size: 11, color: '#c62828' }
                     }] : []),
                     // ☀️ zone: solar directly serving load (midday) — sit low inside the blue solar area
-                    ...(showDesignedSolar ? [regionLabel(iMid, Math.max(20, load_curve[iMid] * 0.4), `☀️ Direct Solar<br><b>${direct_consumed_day.toFixed(0)} kWh/Day</b><br><b>${direct_solar_pct.toFixed(1)}%</b> of generated solar`, '#0277bd', 'rgba(179,229,252,0.9)')] : []),
+                    ...(showDesignedSolar ? [regionLabel(iMid, Math.max(20, load_curve[iMid] * 0.4), `☀️ Direct Solar<br><b>${label_direct.toFixed(0)} kWh/Day</b><br><b>${label_direct_pct.toFixed(1)}%</b> of generated solar`, '#0277bd', 'rgba(179,229,252,0.9)')] : []),
                     // 🔋 zone: battery discharging (evening) — energy delivered, hours, and depth of discharge
                     ...(maxDisch4 > 0.1 ? [{
                         x: times[iDisch4], y: midBand(iDisch4), xref: 'x', yref: 'y',
-                        text: `🔋 <b>BESS Discharge</b><br>⏱ ${dischWindow}<br>⚡ Total <b>${bess_discharge_kwh_day.toFixed(0)} kWh/Day</b><br>🔻 DOD <b>${dod_pct.toFixed(0)}%</b> (Limit ${dod}%)`,
+                        text: `🔋 <b>BESS Discharge</b><br>⏱ ${dischWindow}<br>⚡ Total <b>${label_discharge.toFixed(0)} kWh/Day</b><br>🔻 DOD <b>${dod_pct.toFixed(0)}%</b> (Limit ${dod}%)`,
                         showarrow: true, arrowhead: 2, arrowcolor: '#c2185b', ax: 50, ay: -60,
                         bgcolor: 'rgba(248,187,208,0.95)', bordercolor: '#c2185b', borderwidth: 1, font: { size: 11, color: '#880e4f' }
                     }] : []),
