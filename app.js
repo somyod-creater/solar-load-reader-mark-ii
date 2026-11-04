@@ -1907,13 +1907,10 @@
                     activeSolarSource = payload.activeSolarSource || 'pvsyst';
                     updatePVSystUI();
                 }
-                if (payload.importedPVSystReport) {
-                    // The sizing inputs are not saved, so without this they would fall back to
-                    // their defaults on every reload and have to be typed in again.
-                    importedPVSystReport = payload.importedPVSystReport;
-                    applyPVSystReport(importedPVSystReport);
-                    renderPVSystReportStatus();
-                }
+                // The sizing inputs are not saved, so without this they would fall back to
+                // their defaults on every reload and have to be typed in again.
+                importedPVSystReport = payload.importedPVSystReport || null;
+                syncPVSystSizing();
 
                 if (!payload.rawDataPoints || payload.rawDataPoints.length === 0) {
                     if (importedPVSystData) {
@@ -2335,6 +2332,8 @@
         // need it. Page 2 carries the summary and page 3 the module rating.
         const PDFJS_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/';
         const PVSYST_REPORT_PAGES = 3;
+        // kWh/kWp/year. The four real Thai reports this was checked on ran 1,371 to 1,412.
+        const PVSYST_TYPICAL_YIELD = 1400;
         let pdfJsLoading = null;
 
         function loadPdfJs() {
@@ -2423,6 +2422,28 @@
             }
         }
 
+        // Fills the sizing inputs from whatever PVsyst data is loaded, so an import never
+        // leaves the 1000 kWp / 500 kW defaults in place: those would price the wrong system
+        // and clip the E_Grid curve. A CSV carries no size at all, so without a report the
+        // kWp is worked back from its yearly energy and flagged as an estimate.
+        function syncPVSystSizing() {
+            if (importedPVSystReport) {
+                applyPVSystReport(importedPVSystReport);
+            } else if (importedPVSystData) {
+                applyPVSystReport(estimatePVSystSizing(importedPVSystData));
+            }
+            renderPVSystReportStatus();
+        }
+
+        function estimatePVSystSizing(pvsyst) {
+            return {
+                kwp: Math.round(pvsyst.annualTotalMWh * 1000 / PVSYST_TYPICAL_YIELD),
+                // E_Grid is already AC output, so its own peak is the limit that clips nothing.
+                inverterKw: Math.ceil(pvsyst.peakPowerKw),
+                specificYield: PVSYST_TYPICAL_YIELD
+            };
+        }
+
         function renderPVSystReportStatus(errorText) {
             const el = document.getElementById('pvsystReportStatus');
             if (!el) return;
@@ -2448,6 +2469,12 @@
                             `CSV ${Math.round(csvKwh).toLocaleString()} kWh อาจคนละ Variant`;
                     }
                 }
+            } else if (importedPVSystData) {
+                const estimate = estimatePVSystSizing(importedPVSystData);
+                text = `⚠️ ${estimate.kwp.toLocaleString()} kWp เป็นค่าประมาณจากพลังงานใน CSV · ` +
+                    `Inverter ${estimate.inverterKw.toLocaleString()} kW จาก Peak E_Grid — ` +
+                    `ใส่ PDF Report เพื่อใช้ค่าจริงก่อนคำนวณเงินลงทุน`;
+                warn = true;
             }
             el.textContent = text;
             el.style.display = text ? 'block' : 'none';
@@ -2464,8 +2491,7 @@
                     return;
                 }
                 importedPVSystReport = report;
-                applyPVSystReport(report);
-                renderPVSystReportStatus();
+                syncPVSystSizing();
                 updateDashboard();
                 saveImportedState(lastUploadedFiles.map(f => f.name));
             } catch (err) {
@@ -2497,7 +2523,7 @@
                     activeSolarSource = 'pvsyst';
 
                     updatePVSystUI();
-                    renderPVSystReportStatus();
+                    syncPVSystSizing();
                     if (!rawDataPoints || rawDataPoints.length === 0) {
                         // No real load uploaded - rebuild chart1's axis now so the per-month PVSyst
                         // comparison traces show up immediately, not only after the period toggle
