@@ -384,17 +384,18 @@
                     <div class="upload-body">
                         <div id="pvsystDropzone" class="dropzone">
                             <span class="dropzone-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg></span>
-                            <p class="dropzone-title">ลากไฟล์ PVSyst (.csv / .txt / .xlsx) หรือคลิกเลือกไฟล์</p>
-                            <p class="dropzone-sub">ดึงข้อมูลการผลิต <b>E_Grid (kW)</b> รายชั่วโมงจาก Simulation จริง</p>
+                            <p class="dropzone-title">ลากไฟล์ PVSyst (.csv / .pdf) หรือคลิกเลือกไฟล์ เลือกพร้อมกันได้</p>
+                            <p class="dropzone-sub"><b>Hourly CSV</b> ให้กราฟ E_Grid รายชั่วโมง · <b>PDF Report</b> เติม System Size, Inverter Limit และ PSH ให้</p>
                             <button type="button" class="btn-browse-file" onclick="document.getElementById('pvsystFileInput').click();">☀️ คลิกเลือกไฟล์ PVSyst</button>
                         </div>
-                        <input type="file" id="pvsystFileInput" accept=".csv,.txt,.xlsx,.xls" style="display: none;">
+                        <input type="file" id="pvsystFileInput" multiple accept=".csv,.txt,.xlsx,.xls,.pdf" style="display: none;">
                         <div>
                             <!-- background/color/border are toggled by app.js (updatePVSystUI) -->
                             <div id="pvsystStatus" class="status-box"
                                 style="background: #fef9c3;">
                                 ℹ️ ยังไม่ได้นำเข้าไฟล์ PVSyst (ระบบกำลังใช้ข้อมูลแสง PVGIS รายชั่วโมง)
                             </div>
+                            <div id="pvsystReportStatus" class="status-box" style="display: none; margin-top: 6px;"></div>
                             <div id="pvsystInfoBox" class="info-box">
                                 <div class="info-box-head">
                                     <strong>ข้อมูล PVSyst Simulation:</strong>

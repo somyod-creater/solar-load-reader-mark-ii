@@ -5,6 +5,7 @@
         var plantReportData = null;
         var importedNetLoadData = null;
         var importedPVSystData = null;
+        var importedPVSystReport = null;   // figures read from a PVsyst PDF report
         var activeSolarSource = 'formula'; // 'formula' | 'pvsyst' | 'compare'
         var monthsAreSolar = false; // true when data.months holds PVSyst per-month curves instead of real per-month load averages
         var compareTraceIndex = -1;
@@ -1879,6 +1880,7 @@
                         hourlyMeanProfile: importedPVSystData.hourlyMeanProfile,
                         monthlySummary: importedPVSystData.monthlySummary
                     } : null,
+                    importedPVSystReport: importedPVSystReport,
                     activeSolarSource: activeSolarSource,
                     ampConversion: lastAmpConversion
                 };
@@ -1904,6 +1906,13 @@
                     importedPVSystData = payload.importedPVSystData;
                     activeSolarSource = payload.activeSolarSource || 'pvsyst';
                     updatePVSystUI();
+                }
+                if (payload.importedPVSystReport) {
+                    // The sizing inputs are not saved, so without this they would fall back to
+                    // their defaults on every reload and have to be typed in again.
+                    importedPVSystReport = payload.importedPVSystReport;
+                    applyPVSystReport(importedPVSystReport);
+                    renderPVSystReportStatus();
                 }
 
                 if (!payload.rawDataPoints || payload.rawDataPoints.length === 0) {
@@ -2319,9 +2328,159 @@
             };
         }
 
+        // --- PVsyst PDF report ----------------------------------------------------
+        // The hourly CSV holds only date and E_Grid. System size and inverter power are not
+        // in it as figures, only in a free-text variant name, so they come from the report.
+        // pdf.js is loaded on the first PDF rather than with the page: most sessions never
+        // need it. Page 2 carries the summary and page 3 the module rating.
+        const PDFJS_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/';
+        const PVSYST_REPORT_PAGES = 3;
+        let pdfJsLoading = null;
+
+        function loadPdfJs() {
+            if (!pdfJsLoading) {
+                pdfJsLoading = new Promise((resolve, reject) => {
+                    const script = document.createElement('script');
+                    script.src = PDFJS_BASE + 'pdf.min.js';
+                    script.onload = () => {
+                        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_BASE + 'pdf.worker.min.js';
+                        resolve(window.pdfjsLib);
+                    };
+                    script.onerror = () => {
+                        pdfJsLoading = null;   // allow a retry once the network is back
+                        reject(new Error('โหลดตัวอ่าน PDF ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ต'));
+                    };
+                    document.head.appendChild(script);
+                });
+            }
+            return pdfJsLoading;
+        }
+
+        // Rebuilds visual lines, because the report's labels and values are separate text
+        // runs that only sit next to each other by position on the page.
+        async function readPdfText(arrayBuffer, maxPages) {
+            const pdfjs = await loadPdfJs();
+            const doc = await pdfjs.getDocument({ data: arrayBuffer }).promise;
+            const lines = [];
+            for (let p = 1; p <= Math.min(doc.numPages, maxPages); p++) {
+                const content = await (await doc.getPage(p)).getTextContent();
+                const rows = {};
+                content.items.forEach(item => {
+                    if (!item.str.trim()) return;
+                    const y = Math.round(item.transform[5]);
+                    (rows[y] = rows[y] || []).push(item);
+                });
+                Object.keys(rows).map(Number).sort((a, b) => b - a).forEach(y => {
+                    lines.push(rows[y].sort((a, b) => a.transform[4] - b.transform[4])
+                        .map(item => item.str.trim()).join(' '));
+                });
+            }
+            return lines.join('\n');
+        }
+
+        function parsePVSystReportText(text) {
+            if (!/PVsyst/i.test(text)) return null;
+            const num = s => parseFloat(String(s).replace(/,/g, ''));
+            const scaled = (m, base) => m ? num(m[1]) * ({ k: 1, M: 1000, G: 1000000 }[m[2]] || 1) : base;
+            // Per-array blocks further on repeat "Total power", so the summary comes first.
+            const summaryAt = text.indexOf('System information');
+            const summary = summaryAt >= 0 ? text.slice(summaryAt) : text;
+
+            const pnomKw = scaled(summary.match(/Pnom total\s+([\d.,]+)\s*([kM])Wp/), NaN);
+            const inverterKw = scaled(summary.match(/Total power\s+([\d.,]+)\s*([kM])Wac/), NaN);
+            if (!isFinite(pnomKw) || !isFinite(inverterKw)) return null;
+
+            // Pnom is printed to whole kW. Modules x rating gives the exact size whenever the
+            // array uses one module rating and the two agree.
+            let kwp = pnomKw;
+            const modules = summary.match(/Nb\. of modules\s+([\d.,]+)/);
+            const ratings = new Set(Array.from(text.matchAll(/Unit Nom\. Power\s+([\d.]+)\s*Wp/g), m => m[1]));
+            if (modules && ratings.size === 1) {
+                const exact = num(modules[1]) * parseFloat(Array.from(ratings)[0]) / 1000;
+                if (Math.abs(exact - pnomKw) / pnomKw < 0.01) kwp = parseFloat(exact.toFixed(2));
+            }
+
+            const specific = summary.match(/Specific production\s+([\d.,]+)\s*kWh\/kWp/);
+            const pr = summary.match(/Perf\. Ratio PR\s+([\d.,]+)\s*%/);
+            const project = text.match(/^Project:\s*(.+)$/m);
+            const variant = text.match(/^Variant:\s*(.+)$/m);
+            return {
+                project: project ? project[1].trim() : '',
+                variant: variant ? variant[1].trim() : '',
+                kwp,
+                inverterKw,
+                specificYield: specific ? num(specific[1]) : null,
+                performanceRatio: pr ? num(pr[1]) : null,
+                producedKwh: scaled(summary.match(/Produced Energy\s+([\d.,]+)\s*([kMG])Wh\/year/), null)
+            };
+        }
+
+        function applyPVSystReport(report) {
+            document.getElementById('kwpInput').value = report.kwp;
+            document.getElementById('invInput').value = report.inverterKw;
+            if (report.specificYield) {
+                document.getElementById('solarPshInput').value = (report.specificYield / 365).toFixed(2);
+            }
+        }
+
+        function renderPVSystReportStatus(errorText) {
+            const el = document.getElementById('pvsystReportStatus');
+            if (!el) return;
+            const report = importedPVSystReport;
+            let text = '';
+            let warn = false;
+            if (errorText) {
+                text = errorText;
+                warn = true;
+            } else if (report) {
+                text = `📄 ${report.project || 'PVsyst Report'}: ${report.kwp.toLocaleString()} kWp · ` +
+                    `Inverter ${report.inverterKw.toLocaleString()} kW` +
+                    (report.specificYield ? ` · PSH ${(report.specificYield / 365).toFixed(2)}` : '') +
+                    (report.performanceRatio ? ` · PR ${report.performanceRatio}%` : '');
+                if (!importedPVSystData) {
+                    text += ' — ยังต้องใช้ไฟล์ Hourly CSV สำหรับกราฟกำลังผลิตรายชั่วโมง';
+                } else if (report.producedKwh) {
+                    // Report and CSV are exported separately, so they can come from different variants.
+                    const csvKwh = importedPVSystData.annualTotalMWh * 1000;
+                    if (Math.abs(csvKwh - report.producedKwh) / report.producedKwh > 0.03) {
+                        warn = true;
+                        text += ` — ⚠️ พลังงานต่อปีไม่ตรงกัน: Report ${Math.round(report.producedKwh).toLocaleString()} kWh, ` +
+                            `CSV ${Math.round(csvKwh).toLocaleString()} kWh อาจคนละ Variant`;
+                    }
+                }
+            }
+            el.textContent = text;
+            el.style.display = text ? 'block' : 'none';
+            el.classList.toggle('is-warn', warn);
+        }
+
+        async function importPVSystReport(file) {
+            try {
+                renderPVSystReportStatus(`⏳ กำลังอ่าน ${file.name}...`);
+                const text = await readPdfText(await file.arrayBuffer(), PVSYST_REPORT_PAGES);
+                const report = parsePVSystReportText(text);
+                if (!report) {
+                    renderPVSystReportStatus(`❌ ไม่พบ Pnom total และ Total power ใน ${file.name} กรุณาใช้ไฟล์ PVsyst Simulation Report`);
+                    return;
+                }
+                importedPVSystReport = report;
+                applyPVSystReport(report);
+                renderPVSystReportStatus();
+                updateDashboard();
+                saveImportedState(lastUploadedFiles.map(f => f.name));
+            } catch (err) {
+                console.error('Error reading PVsyst report', err);
+                renderPVSystReportStatus(`❌ อ่านไฟล์ ${file.name} ไม่สำเร็จ: ${err.message}`);
+            }
+        }
+
         function handlePVSystUpload(files) {
             if (!files || files.length === 0) return;
-            const file = files[0];
+            const list = Array.from(files);
+            const report = list.find(f => /\.pdf$/i.test(f.name));
+            if (report) importPVSystReport(report);
+            const file = list.find(f => !/\.pdf$/i.test(f.name));
+            if (!file) return;
             const statusEl = document.getElementById('pvsystStatus');
             if (statusEl) statusEl.innerHTML = `⏳ กำลังอ่านข้อมูล PVSyst จาก ${file.name}...`;
 
@@ -2338,6 +2497,7 @@
                     activeSolarSource = 'pvsyst';
 
                     updatePVSystUI();
+                    renderPVSystReportStatus();
                     if (!rawDataPoints || rawDataPoints.length === 0) {
                         // No real load uploaded - rebuild chart1's axis now so the per-month PVSyst
                         // comparison traces show up immediately, not only after the period toggle
@@ -2475,10 +2635,12 @@
 
         function clearPVSystData() {
             importedPVSystData = null;
+            importedPVSystReport = null;
             activeSolarSource = 'formula';
             const input = document.getElementById('pvsystFileInput');
             if (input) input.value = '';
             updatePVSystUI();
+            renderPVSystReportStatus();
             if (monthsAreSolar) {
                 // The per-month traces on chart1 were built from the PVSyst data we just cleared.
                 monthsAreSolar = false;
