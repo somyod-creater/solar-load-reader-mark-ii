@@ -40,6 +40,7 @@
         const PSH = 4;                      // Peak Sun Hours (Thailand average)
         const SOLAR_SUNRISE = 6;
         const SOLAR_SUNSET = 18;
+        const SOLAR_PEAK_RATIO = 0.85;
         const PSH_DEFAULT_NOTE = 'net full-power hours/day; set per site';
         const PEAK_SHAVE_SEARCH_MAX = 2500;
         const PEAK_SHAVE_STEP = 5;
@@ -322,9 +323,11 @@
 
         // ===================== Solar model (ideal day) =====================
         // No irradiance data for the actual site, so the day is modelled from two
-        // numbers the user sets, with nothing weather-derived baked in:
-        //   Peak Ratio  - midday power as a share of kWp (system efficiency at full sun)
-        //   PSH         - net full-power hours per day, which fixes the daily energy
+        // numbers, with nothing weather-derived baked in:
+        //   Peak Ratio  - midday power as a share of kWp (system efficiency at full sun).
+        //                 Fixed: as an input it was taken for PVsyst's Performance Ratio.
+        //   PSH         - net full-power hours per day, set by the user, which fixes the
+        //                 daily energy
         //
         // The shape is sin^n across the daylight window, with n solved so that
         //   peak = peakRatio x kWp      what the inverter sees at noon, so clipping shows
@@ -337,13 +340,10 @@
         // unused: it describes one location and would be wrong for a site elsewhere.
 
         function getSolarPeakRatio() {
-            const el = document.getElementById('solarPeakRatioInput');
-            const v = parseFloat(el && el.value);
-            const pct = isFinite(v) ? v / 100 : 0.85;
             // Below PSH/window a peak that low cannot carry the day's energy; above ~95%
             // of kWp is not reachable once temperature and wiring losses are counted.
             const floor = (getSolarPSH() / (SOLAR_SUNSET - SOLAR_SUNRISE)) * 1.05;
-            return Math.min(0.95, Math.max(floor, pct));
+            return Math.min(0.95, Math.max(floor, SOLAR_PEAK_RATIO));
         }
 
         function getSolarPSH() {
@@ -827,7 +827,7 @@
                 } else if (activeSolarSource === 'compare' && importedPVSystData) {
                     sourceDesc = `<b style="color:#7c3aed;">🔀 โหมดเปรียบเทียบ:</b> เส้นทึบสีส้ม = <b style="color:#d97706;">PVSyst Simulation E_Grid</b> (${importedPVSystData.peakPowerKw.toLocaleString()} kW peak) เทียบกับ เส้นประสีม่วง = <b style="color:#7c3aed;">สูตรอุดมคติ</b> (${kwp} kWp)`;
                 } else {
-                    sourceDesc = `<b style="color:#0284c7;">⚙️ แหล่งข้อมูล Solar: สูตรอุดมคติ</b> · ${kwp} kWp · ยอดพีค ${(kwp * getSolarPeakRatio()).toFixed(0)} kW (PR ${(getSolarPeakRatio() * 100).toFixed(0)}%) · PSH ${getSolarPSH()} ชม./วัน → ${solarDailyKwh(kwp).toFixed(0)} kWh/วัน`;
+                    sourceDesc = `<b style="color:#0284c7;">⚙️ แหล่งข้อมูล Solar: สูตรอุดมคติ</b> · ${kwp} kWp · ยอดพีค ${(kwp * getSolarPeakRatio()).toFixed(0)} kW · PSH ${getSolarPSH()} ชม./วัน → ${solarDailyKwh(kwp).toFixed(0)} kWh/วัน`;
                 }
                 const loadDesc = fusionLoadIsGrid
                     ? 'เส้นสีดำคือ <b>Grid Power (โหลดสุทธิ)</b> ที่โรงงานดึงจากระบบจำหน่ายไฟฟ้า'
