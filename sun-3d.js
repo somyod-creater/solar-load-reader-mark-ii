@@ -46,6 +46,11 @@
         return Math.pow(0.7, Math.pow(1 / Math.sin(Math.max(altitude, 1) * RAD), 0.678));
     }
 
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const unit = a => { const l = Math.hypot(...a) || 1; return a.map(c => c / l); };
+    const along = (p, d, k) => [p[0] + d[0] * k, p[1] + d[1] * k, p[2] + d[2] * k];
+
     // ===================== Ray tests =====================
     // Bounding-volume tree over triangles (9 numbers each).
     function buildTree(tri) {
@@ -143,27 +148,222 @@
         return n.map(c => c / len);
     }
 
-    // Look straight down on a grid and keep the top surface wherever it is roof-like.
-    function sampleRoof(tree, minHeight, target) {
-        const points = [];
-        if (!tree.nodes.length) return { points, step: 0 };
-        const b = tree.nodes[0].b;
-        const w = b[3] - b[0], d = b[5] - b[2];
-        const step = Math.max(0.25, Math.sqrt(w * d / target), Math.max(w, d) / 400);
-        const nx = Math.max(1, Math.floor(w / step)), nz = Math.max(1, Math.floor(d / step));
-        for (let i = 0; i < nx; i++) {
-            for (let j = 0; j < nz; j++) {
-                const o = [b[0] + (w - nx * step) / 2 + (i + 0.5) * step, b[4] + 1, b[2] + (d - nz * step) / 2 + (j + 0.5) * step];
-                const hit = castRay(tree, o, [0, -1, 0]);
-                if (!hit) continue;
-                const y = o[1] - hit.t;
-                if (y - b[1] < minHeight) continue;
-                const n = upNormal(tree.tri, hit.index);
-                if (n[1] < 0.35) continue; // steeper than about 70 degrees is a wall
-                points.push({ p: [o[0], y, o[2]], n, area: step * step / n[1] });
-            }
+    // Sort the model's triangles into flat patches (touching and coplanar) and separate objects
+    // (touching at all). Per triangle: patch, the patch it belongs to (-1 for walls and second
+    // copies of a face), and area, that patch's area, or 0 where it cannot be a roof or shelter
+    // anything: walls, copies, and round objects such as trees.
+    function flatPatches(tree) {
+        const { tri, nodes } = tree, count = tri.length / 9;
+        const b = nodes.length ? nodes[0].b : [0, 0, 0, 0, 0, 0];
+        const grain = Math.max(0.01, Math.max(b[3] - b[0], b[4] - b[1], b[5] - b[2]) / 130000);
+        const keyAt = o => ((Math.round((tri[o] - b[0]) / grain) * 131072) + Math.round((tri[o + 1] - b[1]) / grain)) * 131072 + Math.round((tri[o + 2] - b[2]) / grain);
+        const patch = new Int32Array(count), object = new Int32Array(count);
+        const find = (set, i) => { while (set[i] !== i) { set[i] = set[set[i]]; i = set[i]; } return i; };
+        const corners = new Map(), faces = new Set();
+        const size = new Float64Array(count), usable = new Uint8Array(count), normals = [];
+        for (let i = 0; i < count; i++) {
+            patch[i] = object[i] = i;
+            const p = i * 9, keys = [keyAt(p), keyAt(p + 3), keyAt(p + 6)];
+            const n = normals[i] = upNormal(tri, i);
+            const e = [0, 1, 2].map(k => tri[p + 3 + k] - tri[p + k]), f = [0, 1, 2].map(k => tri[p + 6 + k] - tri[p + k]);
+            size[i] = Math.hypot(e[1] * f[2] - e[2] * f[1], e[2] * f[0] - e[0] * f[2], e[0] * f[1] - e[1] * f[0]) / 2;
+            const name = keys.slice().sort((x, y) => x - y).join();
+            usable[i] = size[i] > 1e-6 && n[1] >= 0.35 && !faces.has(name) ? 1 : 0;
+            faces.add(name);
+            keys.forEach(key => {
+                // One entry per direction met at this corner, so busy corners stay cheap
+                const met = corners.get(key);
+                if (!met) { corners.set(key, [i]); return; }
+                object[find(object, i)] = find(object, met[0]);
+                const same = met.find(j => normals[j][0] * n[0] + normals[j][1] * n[1] + normals[j][2] * n[2] > 0.9995);
+                if (same === undefined) met.push(i); else patch[find(patch, i)] = find(patch, same);
+            });
         }
-        return { points, step };
+        const area = new Float64Array(count), objects = new Map();
+        for (let i = 0; i < count; i++) if (usable[i]) area[find(patch, i)] += size[i];
+        for (let i = 0; i < count; i++) {
+            if (!area[i]) continue;
+            const id = find(object, i), o = objects.get(id) || { total: 0, largest: 0, patches: 0 };
+            o.total += area[i]; o.largest = Math.max(o.largest, area[i]); o.patches++;
+            objects.set(id, o);
+        }
+        const roof = Float64Array.from({ length: count }, (_, i) => {
+            if (!usable[i]) return 0;
+            const o = objects.get(find(object, i));
+            const round = o.patches >= 12 && o.largest < 12 && o.largest < o.total * 0.15;
+            return round ? 0 : area[find(patch, i)];
+        });
+        return { area: roof, patch: Int32Array.from({ length: count }, (_, i) => usable[i] ? find(patch, i) : -1) };
+    }
+
+    // Solar panels drawn in the model: flat rectangles of module size, open to the sky, at least
+    // two alike. Returns blocks of neighbouring panels, shaped like planPanels' result:
+    // {u, v, n, w, h, cells: [{center}]}, with w across the short side (u) and h along the long (v).
+    function findPanels(tree, minHeight) {
+        if (!tree.nodes.length) return [];
+        const { tri } = tree, ground = tree.nodes[0].b[1], { patch } = flatPatches(tree);
+        const patches = new Map();
+        patch.forEach((id, i) => {
+            if (id < 0) return;
+            if (!patches.has(id)) patches.set(id, []);
+            patches.get(id).push(i);
+        });
+        let found = [];
+        patches.forEach(list => {
+            let area = 0;
+            const points = [], sides = new Map(), n = upNormal(tri, list[0]);
+            for (const i of list) {
+                const t = [0, 3, 6].map(o => [tri[i * 9 + o], tri[i * 9 + o + 1], tri[i * 9 + o + 2]]);
+                area += Math.hypot(...cross(t[1].map((x, k) => x - t[0][k]), t[2].map((x, k) => x - t[0][k]))) / 2;
+                if (area > 4.2) return;
+                points.push(...t);
+            }
+            if (area < 1.2) return;
+            const a = unit(cross(Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 0, 1], n)), b = cross(n, a);
+            for (let i = 0; i < points.length; i++) {
+                const d = points[i - i % 3 + (i + 1) % 3].map((x, k) => x - points[i][k]);
+                if (Math.hypot(...d) < 0.3) continue;
+                const turn = ((Math.atan2(dot(d, b), dot(d, a)) % (Math.PI / 2)) + Math.PI / 2) % (Math.PI / 2);
+                sides.set(Math.round(turn * 300), turn);
+            }
+            // The smallest rectangle around the patch lies along one of its edges
+            let best = null;
+            for (const turn of [...sides.values()].slice(0, 40)) {
+                const u = a.map((x, k) => x * Math.cos(turn) + b[k] * Math.sin(turn)), v = cross(n, u);
+                let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
+                points.forEach(p => { const x = dot(p, u), y = dot(p, v); u0 = Math.min(u0, x); u1 = Math.max(u1, x); v0 = Math.min(v0, y); v1 = Math.max(v1, y); });
+                if (!best || (u1 - u0) * (v1 - v0) < best.w * best.h) best = { u, v, w: u1 - u0, h: v1 - v0, x: (u0 + u1) / 2, y: (v0 + v1) / 2 };
+            }
+            if (!best) return;
+            if (best.w > best.h) best = { u: best.v, v: best.u.map(x => -x), w: best.h, h: best.w, x: best.y, y: -best.x };
+            const { u, v, w, h, x, y } = best;
+            if (w < 0.9 || w > 1.45 || h < 1.45 || h > 2.6 || area < w * h * 0.93) return;
+            const center = [0, 1, 2].map(k => u[k] * x + v[k] * y + n[k] * dot(points[0], n));
+            if (center[1] - ground < minHeight) return;
+            found.push({ u, v, n, w, h, center });
+        });
+
+        // A panel drawn with thickness has a second rectangle underneath: keep the top one
+        found.sort((p, q) => q.center[1] - p.center[1]);
+        const tops = [];
+        found.forEach(p => {
+            const under = tops.some(q => {
+                const d = p.center.map((x, k) => x - q.center[k]), drop = dot(d, q.n);
+                return Math.abs(drop) < 0.4 && Math.hypot(...d.map((x, k) => x - q.n[k] * drop)) < 0.4;
+            });
+            if (!under) tops.push(p);
+        });
+        const alike = (p, q) => Math.abs(p.w - q.w) < 0.03 && Math.abs(p.h - q.h) < 0.03;
+        found = tops.filter(p => tops.some(q => q !== p && alike(p, q)) && [[0, 0], [-1, -1], [1, -1], [1, 1], [-1, 1]].some(([x, y]) =>
+            !castRay(tree, along(along(along(p.center, p.u, x * p.w * 0.4), p.v, y * p.h * 0.4), p.n, 0.05), [0, 1, 0], true)));
+
+        const blocks = [], left = new Set(found);
+        for (const first of found) {
+            if (!left.delete(first)) continue;
+            const block = [first];
+            for (let i = 0; i < block.length; i++) {
+                const p = block[i];
+                left.forEach(q => {
+                    if (!alike(p, q) || dot(p.n, q.n) < 0.999 || Math.abs(dot(p.v, q.v)) < 0.99) return;
+                    const d = q.center.map((x, k) => x - p.center[k]);
+                    const x = Math.abs(dot(d, p.u)), y = Math.abs(dot(d, p.v));
+                    if (Math.abs(dot(d, p.n)) < 0.1 && ((x < p.w + 0.12 && y < p.h * 0.3) || (y < p.h + 0.12 && x < p.w * 0.3))) { left.delete(q); block.push(q); }
+                });
+            }
+            const { u, v, n, w, h } = first;
+            blocks.push({ u, v, n, w, h, cells: block.map(p => ({ center: p.center })) });
+        }
+        return blocks;
+    }
+
+    // The same model with those panels taken away, to look at the bare roof
+    function withoutPanels(tree, blocks) {
+        const { tri } = tree, near = new Map(), size = 3;
+        blocks.forEach(b => b.cells.forEach(({ center }) => {
+            const i = Math.floor(center[0] / size), j = Math.floor(center[2] / size);
+            for (let x = i - 1; x <= i + 1; x++) for (let z = j - 1; z <= j + 1; z++) {
+                const key = x + ',' + z;
+                if (!near.has(key)) near.set(key, []);
+                near.get(key).push({ b, center });
+            }
+        }));
+        const kept = [];
+        for (let i = 0; i < tri.length; i += 9) {
+            const around = near.get(Math.floor((tri[i] + tri[i + 3] + tri[i + 6]) / 3 / size) + ',' + Math.floor((tri[i + 2] + tri[i + 5] + tri[i + 8]) / 3 / size));
+            const part = around && around.some(({ b, center }) => [0, 3, 6].every(o => {
+                const d = [0, 1, 2].map(k => tri[i + o + k] - center[k]), up = dot(d, b.n);
+                return Math.abs(dot(d, b.u)) < b.w / 2 + 0.05 && Math.abs(dot(d, b.v)) < b.h / 2 + 0.05 && up < 0.05 && up > -0.08;
+            }));
+            if (!part) for (let k = 0; k < 9; k++) kept.push(tri[i + k]);
+        }
+        return buildTree(new Float32Array(kept));
+    }
+
+    // Roof surfaces open to the sky, cut into small triangles that follow the model exactly.
+    // Returns {vertices: [{p, n}], faces: [{v: [a, b, c], area}]}; faces wind to face up.
+    function roofSurface(tree, minHeight, minPatch, target) {
+        const vertices = [], faces = [];
+        if (!tree.nodes.length) return { vertices, faces };
+        const { tri } = tree, ground = tree.nodes[0].b[1];
+        const patchArea = flatPatches(tree).area;
+        const least = Math.max(minPatch, 1e-6);
+        const chosen = [];
+        let total = 0;
+        for (let i = 0; i < patchArea.length; i++) {
+            if (patchArea[i] < least) continue;
+            const p = i * 9;
+            if (Math.max(tri[p + 1], tri[p + 4], tri[p + 7]) - ground < minHeight) continue;
+            const e = [0, 1, 2].map(k => tri[p + 3 + k] - tri[p + k]), f = [0, 1, 2].map(k => tri[p + 6 + k] - tri[p + k]);
+            total += Math.hypot(...cross(e, f)) / 2;
+            chosen.push(i);
+        }
+        const edge = Math.max(0.2, Math.sqrt(total / target) * 2);
+
+        // Something overhead hides a surface from the sky, unless it is a tree or a small part
+        const covered = (p, n) => {
+            let o = along(p, n, 0.03);
+            for (let k = 0; k < 40; k++) {
+                const hit = castRay(tree, o, [0, 1, 0]);
+                if (!hit) return false;
+                if (patchArea[hit.index] >= least) return true;
+                o = [o[0], o[1] + hit.t + 0.002, o[2]];
+            }
+            return true;
+        };
+
+        chosen.forEach(i => {
+            const p = i * 9, n = upNormal(tri, i), known = new Map();
+            let [a, b, c] = [0, 3, 6].map(o => [tri[p + o], tri[p + o + 1], tri[p + o + 2]]);
+            if (dot(cross(b.map((x, k) => x - a[k]), c.map((x, k) => x - a[k])), n) < 0) [b, c] = [c, b];
+            const middle = [0, 1, 2].map(k => (a[k] + b[k] + c[k]) / 3);
+            const vertex = q => {
+                const key = q.map(x => x.toFixed(4)).join();
+                if (!known.has(key)) {
+                    // Test a little inside the edge, clear of any wall or parapet standing on it
+                    const d = middle.map((x, k) => x - q[k]), len = Math.hypot(...d) || 1;
+                    known.set(key, vertices.push({ p: q, n, test: along(q, d, Math.min(0.5, 0.06 / len)) }) - 1);
+                }
+                return known.get(key);
+            };
+            const work = [[a, b, c]];
+            while (work.length) {
+                const t = work.pop();
+                const len = [0, 1, 2].map(k => Math.hypot(...t[k].map((x, m) => x - t[(k + 1) % 3][m])));
+                const k = len.indexOf(Math.max(...len));
+                if (len[k] > edge) {
+                    // Halve the longest side; both triangles on a side halve it at the same point
+                    const from = t[k], to = t[(k + 1) % 3], tip = t[(k + 2) % 3];
+                    const half = from.map((x, m) => (x + to[m]) / 2);
+                    work.push([from, half, tip], [half, to, tip]);
+                    continue;
+                }
+                const at = [0, 1, 2].map(m => (t[0][m] + t[1][m] + t[2][m]) / 3);
+                if (at[1] - ground < minHeight || covered(at, n)) continue;
+                const area = Math.hypot(...cross(t[1].map((x, m) => x - t[0][m]), t[2].map((x, m) => x - t[0][m]))) / 2;
+                faces.push({ v: t.map(vertex), area });
+            }
+        });
+        return { vertices, faces };
     }
 
     // Sun directions through the day for each month, in the building's frame.
@@ -195,11 +395,6 @@
     }
 
     // ===================== Panels on a clicked roof surface =====================
-    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-    const unit = a => { const l = Math.hypot(...a) || 1; return a.map(c => c / l); };
-    const along = (p, d, k) => [p[0] + d[0] * k, p[1] + d[1] * k, p[2] + d[2] * k];
-
     // Is q on the surface with normal n, with nothing standing on it or hanging over it?
     function isClearSurface(tree, q, n) {
         const hit = castRay(tree, along(q, n, 0.15), n.map(c => -c));
@@ -328,6 +523,17 @@
         return open > 0 ? 1 - got / open : 1;
     }
 
+    // Share of a panel's area in shadow with the sun in direction dir, from a grid of points.
+    function shadedShare(tree, plan, cell, dir, across, down) {
+        if (dot(plan.n, dir) <= 0) return 1;
+        let shaded = 0;
+        for (let i = 0; i < across; i++) for (let j = 0; j < down; j++) {
+            const p = along(along(cell.center, plan.u, ((i + 0.5) / across - 0.5) * plan.w), plan.v, ((j + 0.5) / down - 0.5) * plan.h);
+            if (castRay(tree, along(p, plan.n, 0.07), dir, true)) shaded++;
+        }
+        return shaded / (across * down);
+    }
+
     // Local clock times of sunrise and sunset (upper limb, with refraction), or null.
     function daylight(year, month, day, lat, lon) {
         let rise = null, set = null, before = null;
@@ -340,7 +546,17 @@
         return rise === null || set === null || set < rise ? null : { rise, set };
     }
 
-    const core = { daylight, sunPosition, sunVector, beamStrength, buildTree, castRay, upNormal, sampleRoof, sunSteps, exposure, planPanels, panelLoss };
+    // The sun's highest point of the day: {altitude, azimuth, hour}
+    function solarNoon(year, month, day, lat, lon) {
+        let best = null;
+        for (let m = 0; m < 1440; m++) {
+            const sun = sunPosition(year, month, day, m / 60, lat, lon);
+            if (!best || sun.altitude > best.altitude) best = { ...sun, hour: m / 60 };
+        }
+        return best;
+    }
+
+    const core = { solarNoon, daylight, sunPosition, sunVector, beamStrength, buildTree, castRay, upNormal, roofSurface, findPanels, withoutPanels, sunSteps, exposure, planPanels, panelLoss, shadedShare };
     if (typeof module !== 'undefined' && module.exports) { module.exports = core; return; }
     root.Sun3D = core;
 
@@ -367,9 +583,10 @@
     let hour = 15;
     let playing = false;
     let probe = null;
-    let results = null;    // {points, step, values}
+    let results = null;    // {vertices, faces, values}: values are per vertex
     let runId = 0;
     let arrays = [];       // {seed: {p, n}, landscape, plan, losses}: panels placed on each surface
+    let filePanels = [];   // {plan, losses}: blocks of panels found in the model itself
     let arrayRun = 0, arrayConfig = '', reshadeTimer = 0;
 
     const loadedScripts = {};
@@ -430,7 +647,7 @@
         building.add(marker);
         scene.add(ambient, light, light.target, ground, building, guides, path, sunBall);
 
-        view = { renderer, scene, camera, controls, ambient, light, mapSize, ground, building, guides, path, sunBall, marker, model: null, heat: null, dirty: true };
+        view = { renderer, scene, camera, controls, ambient, light, mapSize, ground, building, guides, path, sunBall, marker, sunDirection: { value: new THREE.Vector3(0, 1, 0) }, model: null, heat: null, dirty: true };
         controls.addEventListener('change', () => { view.dirty = true; });
 
         const resize = () => {
@@ -518,6 +735,19 @@
         object.traverse(o => { if (o.geometry) o.geometry.dispose(); if (o.material) [].concat(o.material).forEach(m => m.dispose()); });
     }
 
+    // three.js shifts the shadow lookup along the face normal to stop a surface shading itself.
+    // Imported faces are often inside out, where that shift goes the wrong way and draws
+    // stripes. Shift towards the sun instead, whichever way the face points.
+    function shadeBothSides(material) {
+        material.onBeforeCompile = shader => {
+            shader.uniforms.sunDirection = view.sunDirection;
+            const find = 'vec3 shadowWorldNormal = inverseTransformDirection( transformedNormal, viewMatrix );';
+            shader.vertexShader = 'uniform vec3 sunDirection;\n' + shader.vertexShader.replace('#include <shadowmap_vertex>',
+                THREE.ShaderChunk.shadowmap_vertex.replace(find, find + '\nif ( dot( shadowWorldNormal, sunDirection ) < 0.0 ) shadowWorldNormal = - shadowWorldNormal;'));
+        };
+        return material;
+    }
+
     // Bake the loaded model into metres, y-up, centred on the ground, and rebuild the ray tree.
     function placeModel(resetCamera) {
         const zUp = $('sunAxis').value === 'z' || ($('sunAxis').value === 'auto' && (source.ext === '3ds' || source.ext === 'stl'));
@@ -564,10 +794,10 @@
             // Magenta is ColladaLoader's stand-in for a missing material (compared loosely: colour
             // conversion rounds it)
             const missing = c => c.r > 0.98 && c.g < 0.01 && c.b > 0.98;
-            const plain = m => new THREE.MeshLambertMaterial({
+            const plain = m => shadeBothSides(new THREE.MeshLambertMaterial({
                 color: m && m.color && !m.map && !missing(m.color) ? m.color.clone() : '#d1d5db', side: THREE.DoubleSide,
                 transparent: !!(m && m.opacity < 1), opacity: m && m.opacity > 0.1 ? m.opacity : 1
-            });
+            }));
             if (Array.isArray(mesh.material)) mesh.geometry.groups.forEach(g => geometry.addGroup(g.start, g.count, g.materialIndex));
             const out = new THREE.Mesh(geometry, Array.isArray(mesh.material) ? mesh.material.map(plain) : plain(mesh.material));
             out.castShadow = out.receiveShadow = true;
@@ -583,7 +813,7 @@
         clearProbe();
         arrayRun++;
         arrays = [];
-        showArrays();
+        detectPanels();
 
         const size = raw.multiplyScalar(k);
         radius = Math.max(1, size.length() / 2);
@@ -603,10 +833,9 @@
         cam.left = cam.bottom = -R * 1.05; cam.right = cam.top = R * 1.05;
         cam.near = R * 0.1; cam.far = R * 16;
         cam.updateProjectionMatrix();
-        // Depth bias, not normalBias: that one pushes along the face normal, which points the
-        // wrong way on the inside-out faces common in imported models and stripes them with
-        // false shadow. About five shadow-map texels, as a fraction of the light's depth range.
-        light.shadow.bias = -5 * (2.1 * R / view.mapSize) / (cam.far - cam.near);
+        const texel = 2.1 * R / view.mapSize;
+        light.shadow.normalBias = 3 * texel; // applied on the sunny side: see shadeBothSides
+        light.shadow.bias = -2 * texel / (cam.far - cam.near);
         light.target.position.set(0, size.y / 2, 0);
         marker.scale.setScalar(R * 0.012);
         sunBall.scale.setScalar(R * 0.07);
@@ -645,6 +874,7 @@
         const key0 = [month, ...site()].join();
         if ($('sunTrack').dataset.key !== key0) {
             $('sunTrack').dataset.key = key0;
+            showPeaks();
             const day = daylight(year, month, STUDY_DAY, ...site());
             $('sunTrack').style.setProperty('--rise', day ? Math.max(0, share(day.rise)) : 0);
             $('sunTrack').style.setProperty('--set', day ? Math.min(1, share(day.set)) : 1);
@@ -658,6 +888,7 @@
         const up = sun.altitude > 0;
         const { light, ambient, building, sunBall, path, scene } = view;
         building.rotation.y = -heading() * RAD;
+        view.sunDirection.value.set(x, y, z);
         light.position.set(x, y, z).multiplyScalar(radius * 3).add(light.target.position);
         light.intensity = up ? 1.3 * Math.min(1, 0.25 + beamStrength(sun.altitude) * 1.1) : 0;
         ambient.intensity = up ? 0.4 : 0.12;
@@ -665,21 +896,66 @@
         sunBall.position.set(x, y, z).multiplyScalar(radius * 1.7);
         sunBall.visible = up;
 
-        const key = [lat, lon, month, radius].join();
+        const everyMonth = $('sunAllPaths').checked;
+        const key = [lat, lon, month, radius, everyMonth].join();
         if (path.userData.key !== key) {
             path.userData.key = key;
             disposeTree(path);
             path.clear();
-            const pts = [];
-            for (let h = 4; h <= 21; h += 0.1) {
-                const s = sunPosition(year, month, STUDY_DAY, h, lat, lon);
-                if (s.altitude > 0) pts.push(new THREE.Vector3(...sunVector(s, 0)).multiplyScalar(radius * 1.7));
+            const R = radius * 1.7;
+            const curve = m => {
+                const pts = [];
+                for (let h = 4; h <= 21; h += 0.1) {
+                    const s = sunPosition(year, m, STUDY_DAY, h, lat, lon);
+                    if (s.altitude > 0) pts.push(new THREE.Vector3(...sunVector(s, 0)).multiplyScalar(R));
+                }
+                return pts;
+            };
+            // The chosen month is a tube, because WebGL draws every line one pixel wide
+            const chosen = curve(month);
+            if (chosen.length > 2) {
+                path.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(chosen), 120, radius * 0.008, 6), new THREE.MeshBasicMaterial({ color: '#FFB020' })));
             }
-            path.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: '#FFB020' })));
+            if (everyMonth) {
+                MONTHS.forEach((_, i) => {
+                    if (i + 1 === month) return;
+                    path.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(curve(i + 1)), new THREE.LineBasicMaterial({ color: '#FFD98A', transparent: true, opacity: 0.45 })));
+                });
+                // June and December bound the year; the other months fall between them
+                [6, 12].forEach(m => {
+                    const noon = solarNoon(year, m, STUDY_DAY, lat, lon);
+                    const tag = label(MONTHS[m - 1], '#FFD98A');
+                    tag.position.set(...sunVector(noon, 0)).multiplyScalar(R * 1.08);
+                    tag.scale.setScalar(radius * 0.32);
+                    path.add(tag);
+                });
+            }
         }
         $('sunNow').textContent = up ? `มุมเงย ${fmt(sun.altitude, 1)}° · ทิศดวงอาทิตย์ ${fmt(sun.azimuth, 1)}°` : 'ดวงอาทิตย์ต่ำกว่าขอบฟ้า';
         updateProbe(sun);
+        if (filePanels.length) paintFilePanels();
         view.dirty = true;
+    }
+
+    // ---------- Highest sun of each month ----------
+    let peaks = null;
+    function showPeaks() {
+        const key = site().join();
+        if (!peaks || peaks.key !== key) {
+            peaks = { key, noon: MONTHS.map((_, i) => solarNoon(year, i + 1, STUDY_DAY, ...site())) };
+            $('sunPeaks').innerHTML = peaks.noon.map((n, i) => {
+                const degrees = Math.max(0, n.altitude);
+                return `<button type="button" data-month="${i + 1}" aria-label="${MONTHS[i]} สูงสุด ${fmt(degrees)} องศา">
+                    <span>${fmt(degrees)}°</span><i style="height:${(degrees / 90 * 100).toFixed(1)}px"></i><span>${MONTHS[i]}</span></button>`;
+            }).join('');
+        }
+        document.querySelectorAll('#sunPeaks button').forEach((b, i) => {
+            b.classList.toggle('active', i + 1 === month);
+            b.setAttribute('aria-pressed', i + 1 === month);
+        });
+        const n = peaks.noon[month - 1];
+        const side = n.altitude > 89 ? 'เกือบตรงศีรษะ' : n.azimuth > 90 && n.azimuth < 270 ? 'ค่อนไปทางทิศใต้' : 'ค่อนไปทางทิศเหนือ';
+        $('sunPeakNote').textContent = `${MONTHS[month - 1]}: สูงสุด ${fmt(n.altitude, 1)}° เวลา ${clock(n.hour)} น. ${side}`;
     }
 
     // ---------- Click a surface ----------
@@ -726,7 +1002,7 @@
             const [lat, lon] = site();
             probe.day = exposure(tree, probe, sunSteps([month], year, lat, lon, heading(), 0.25));
         }
-        $('sunProbe').textContent = `จุดที่เลือก: ${facing(n)} · ตอนนี้${now} · ทั้งวันได้แดดตรง ${fmt(probe.day.hours, 1)} ชม. เงาบัง ${fmt(probe.day.loss * 100, 1)}%`;
+        $('sunProbe').textContent = `${panelAt(p) || 'จุดที่เลือก: '}${facing(n)} · ตอนนี้${now} · ทั้งวันได้แดดตรง ${fmt(probe.day.hours, 1)} ชม. เงาบัง ${fmt(probe.day.loss * 100, 1)}%`;
     }
 
     // ---------- Roof shading map ----------
@@ -755,16 +1031,18 @@
         button.disabled = true;
         button.textContent = 'กำลังคำนวณ…';
         await new Promise(r => setTimeout(r, 30));
-        const { points, step } = sampleRoof(tree, number('sunMinHeight', 2), 3000);
+        // Panels already in the model would only darken the roof hidden beneath them
+        const bare = filePanels.length ? withoutPanels(tree, filePanels.map(a => a.plan)) : tree;
+        const { vertices, faces } = roofSurface(bare, number('sunMinHeight', 2), number('sunMinPatch', 4), 9000);
         const months = $('sunPeriod').value === 'year' ? MONTHS.map((_, i) => i + 1) : [month];
         const [lat, lon] = site();
         const steps = sunSteps(months, year, lat, lon, heading(), 0.5);
         const values = [];
         let pause = performance.now();
-        for (const point of points) {
-            values.push(exposure(tree, point, steps));
+        for (const { test, n } of vertices) {
+            values.push(exposure(bare, { p: test, n }, steps));
             if (performance.now() - pause > 60) {
-                button.textContent = `กำลังคำนวณ ${Math.round(values.length / points.length * 100)}%`;
+                button.textContent = `กำลังคำนวณ ${Math.round(values.length / vertices.length * 100)}%`;
                 await new Promise(r => setTimeout(r));
                 pause = performance.now();
                 if (id !== runId) return; // the model or site changed meanwhile
@@ -772,31 +1050,27 @@
         }
         button.disabled = false;
         button.textContent = 'วิเคราะห์เงาบนหลังคา';
-        if (!points.length) { status('ไม่พบผิวหลังคาที่สูงกว่าค่าที่กำหนด ลองลดความสูงขั้นต่ำ หรือตรวจแกนตั้งของโมเดล', true); return; }
-        results = { points, step, values, title: months.length > 1 ? 'เฉลี่ยทั้งปี' : 'เดือน ' + MONTHS[month - 1] };
+        if (!faces.length) { status('ไม่พบผิวหลังคาตามเงื่อนไข ลองลดความสูงหรือขนาดผิวขั้นต่ำ หรือตรวจแกนตั้งของโมเดล', true); return; }
+        results = { vertices, faces, values, title: months.length > 1 ? 'เฉลี่ยทั้งปี' : 'เดือน ' + MONTHS[month - 1] };
         showResults();
     }
 
     function showResults() {
-        const { points, step, values, title } = results;
+        const { vertices, faces, values, title } = results;
         const byLoss = $('sunColour').value === 'loss';
-        const area = points.reduce((a, p) => a + p.area, 0);
-        const sum = f => points.reduce((a, p, i) => a + p.area * f(values[i]), 0);
+        const area = faces.reduce((a, f) => a + f.area, 0);
+        const sum = f => faces.reduce((a, t) => a + t.area * (f(values[t.v[0]]) + f(values[t.v[1]]) + f(values[t.v[2]])) / 3, 0);
         const open = sum(v => v.open);
         const good = sum(v => v.loss <= 0.1 ? 1 : 0);
-        const top = Math.max(...values.map(v => v.hours), 0.1);
+        const top = values.reduce((a, v) => Math.max(a, v.hours), 0.1);
 
         if (view.heat) { view.building.remove(view.heat); disposeTree(view.heat); }
-        const heat = new THREE.InstancedMesh(new THREE.PlaneGeometry(step * 1.02, step * 1.02), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }), points.length);
-        const m = new THREE.Object3D(), from = new THREE.Vector3(0, 0, 1), n = new THREE.Vector3();
-        points.forEach((pt, i) => {
-            n.fromArray(pt.n);
-            m.position.fromArray(pt.p).addScaledVector(n, Math.max(0.05, radius * 0.003));
-            m.quaternion.setFromUnitVectors(from, n);
-            m.updateMatrix();
-            heat.setMatrixAt(i, m.matrix);
-            heat.setColorAt(i, rampColour(byLoss ? 1 - values[i].loss : values[i].hours / top));
-        });
+        const geometry = new THREE.BufferGeometry(), colours = [];
+        vertices.forEach((_, i) => { rampColour(byLoss ? 1 - values[i].loss : values[i].hours / top).toArray(colours, i * 3); });
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices.flatMap(v => along(v.p, v.n, 0.03)), 3));
+        geometry.setAttribute('color', new THREE.Float32BufferAttribute(colours, 3));
+        geometry.setIndex(faces.flatMap(f => f.v));
+        const heat = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ vertexColors: true, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2 }));
         view.heat = heat;
         view.building.add(heat);
         view.dirty = true;
@@ -812,8 +1086,126 @@
         $('sunResults').style.display = '';
     }
 
+    // ---------- Panels drawn in the model ----------
+    function detectPanels() {
+        filePanels = findPanels(tree, number('sunMinHeight', 2)).map(plan => ({ plan, losses: null }));
+        if (filePanels.length) shadeArrays(); else showArrays();
+    }
+
+    const maxLoss = () => Math.max(0, number('sunMaxLoss', 10)) / 100 + 1e-9;
+    const percent = loss => loss > 0 && loss < 0.01 ? '<1%' : fmt(loss * 100) + '%';
+
+    const PANEL_COLOURS = { good: '#0b6b63', part: '#b45309', bad: '#b3202c', night: '#334155' };
+    function lossTexture(text, look, wide) {
+        const key = [text, look, wide].join(), known = view.lossMaps || (view.lossMaps = {});
+        if (known[key]) return known[key];
+        const c = document.createElement('canvas');
+        c.width = wide ? 256 : 128; c.height = wide ? 128 : 256;
+        const g = c.getContext('2d');
+        g.fillStyle = '#ffffff'; g.fillRect(0, 0, c.width, c.height);
+        g.fillStyle = PANEL_COLOURS[look]; g.fillRect(6, 6, c.width - 12, c.height - 12);
+        g.fillStyle = '#ffffff'; g.font = '700 52px sans-serif';
+        g.textAlign = 'center'; g.textBaseline = 'middle';
+        g.fillText(text, c.width / 2, c.height / 2, c.width - 20);
+        const t = new THREE.CanvasTexture(c);
+        t.encoding = THREE.sRGBEncoding;
+        t.anisotropy = 8;
+        return (known[key] = t);
+    }
+
+    // Write a figure on every panel from the file: its shadow at the time shown, which follows the
+    // clock, or its loss over the year.
+    let skinKey = '';
+    function paintFilePanels() {
+        const ready = filePanels.filter(a => a.losses), limit = maxLoss();
+        const live = $('sunPanelFigure').value === 'now';
+        const sun = sunPosition(year, month, STUDY_DAY, hour, ...site()), night = sun.altitude <= 0;
+        const count = ready.reduce((a, r) => a + r.losses.length, 0);
+        const grid = count <= 150 ? [5, 10] : count <= 600 ? [3, 5] : [2, 3];
+        const dir = sunVector(sun, heading());
+        const values = ready.map(({ plan, losses }) => !live ? losses
+            : plan.cells.map(cell => night ? 1 : shadedShare(tree, plan, cell, dir, ...grid)));
+        const flat = values.flat();
+        if (live) {
+            const hit = flat.filter(x => x > 0).length;
+            $('sunPanelNow').textContent = !count ? '' : night ? 'ยังไม่มีแดด'
+                : `${clock(hour)} น. เงาบังแผง ${fmt(flat.reduce((a, x) => a + x, 0) / count * 100)}% ของพื้นที่ · โดนเงา ${fmt(hit)} จาก ${fmt(count)} แผง`;
+        } else $('sunPanelNow').textContent = 'แสงตรงที่เสียไปกับเงาทั้งปี ไม่เปลี่ยนตามเวลา';
+
+        const key = [live, night && live, limit, ...flat].join();
+        if (key === skinKey) return;
+        skinKey = key;
+        if (view.skin) { view.building.remove(view.skin); disposeTree(view.skin); }
+        view.skin = new THREE.Group();
+        view.building.add(view.skin);
+        view.dirty = true;
+        const looks = new Map();
+        ready.forEach(({ plan }, k) => {
+            // Text reads from the low side of the panel, or from the south when it lies flat
+            const { u, v, n } = plan, away = n[1] < 0.996 ? [0, 1, 0] : [0, 0, -1];
+            const wide = Math.abs(dot(u, away)) > Math.abs(dot(v, away)), axis = wide ? u : v;
+            const up = dot(axis, away) < 0 ? axis.map(x => -x) : axis;
+            const size = wide ? [plan.h, plan.w] : [plan.w, plan.h];
+            const basis = new THREE.Matrix4().makeBasis(new THREE.Vector3(...cross(up, n)), new THREE.Vector3(...up), new THREE.Vector3(...n))
+                .scale(new THREE.Vector3(...size, 1));
+            plan.cells.forEach(({ center }, i) => {
+                const x = values[k][i], text = live && night ? '–' : percent(x);
+                const look = live && night ? 'night' : x <= limit ? 'good' : live && x <= 0.5 ? 'part' : 'bad';
+                const id = [text, look, wide].join();
+                if (!looks.has(id)) looks.set(id, { map: lossTexture(text, look, wide), places: [] });
+                looks.get(id).places.push(basis.clone().setPosition(...along(center, n, 0.015)));
+            });
+        });
+        looks.forEach(({ map, places }) => {
+            // Part of the picture glows by itself, so figures stay readable in shadow
+            const mesh = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshLambertMaterial({
+                map, emissive: '#ffffff', emissiveMap: map, emissiveIntensity: 0.4, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4
+            }), places.length);
+            places.forEach((m, i) => mesh.setMatrixAt(i, m));
+            mesh.receiveShadow = true;
+            mesh.frustumCulled = false;
+            view.skin.add(mesh);
+        });
+    }
+
+    let fileKwp = 0;
+    function showFilePanels() {
+        const ready = filePanels.filter(a => a.losses), limit = maxLoss();
+        $('sunFilePanels').style.display = ready.length ? '' : 'none';
+        $('sunPanelMode').style.display = ready.length ? '' : 'none';
+        fileKwp = 0;
+        skinKey = '';
+        paintFilePanels();
+        if (!ready.length) return;
+        const all = ready.flatMap(a => a.losses);
+        const cfg = RoofLayout.readConfig();
+        fileKwp = all.length * cfg.panelWp / 1000;
+        const over = all.filter(l => l > limit).length;
+        $('sunFileMetrics').innerHTML = [
+            ['แผงที่พบในไฟล์', fmt(all.length) + ' แผง'],
+            [`กำลังติดตั้ง · แผงละ ${fmt(cfg.panelWp)} W`, fmt(fileKwp, 2) + ' kWp'],
+            ['แสงตรงที่เสียไปกับเงา · ทั้งปี', fmt(all.reduce((a, l) => a + l, 0) / all.length * 100, 1) + '%'],
+            [`เงาบังเกิน ${fmt(number('sunMaxLoss', 10))}%`, `${fmt(over)} แผง`]
+        ].map(([t, v]) => `<div class="metric-card"><div class="metric-title">${t}</div><div class="metric-value">${v}</div></div>`).join('');
+        $('sunFileList').innerHTML = ready.map(({ plan, losses }, i) => `<div class="sun-array"><span><b>ชุดที่ ${i + 1}</b> · ${fmt(losses.length)} แผง · ${fmt(plan.w, 2)} × ${fmt(plan.h, 2)} ม. · ${facing(plan.n)} · เงาบัง ${percent(Math.min(...losses))} ถึง ${percent(Math.max(...losses))}</span>
+            <button type="button" class="btn-sm" data-block="${filePanels.indexOf(ready[i])}">ไม่ใช่แผง</button></div>`).join('');
+    }
+
+    // The panel from the file under a clicked point, as text for the probe line
+    function panelAt(p) {
+        for (const { plan, losses } of filePanels) {
+            if (!losses) continue;
+            const i = plan.cells.findIndex(({ center }) => {
+                const d = p.map((x, k) => x - center[k]);
+                return Math.abs(dot(d, plan.u)) <= plan.w / 2 && Math.abs(dot(d, plan.v)) <= plan.h / 2 && Math.abs(dot(d, plan.n)) < 0.06;
+            });
+            if (i >= 0) return `แผงในไฟล์ เงาบังทั้งปี ${percent(losses[i])} · `;
+        }
+        return '';
+    }
+
     // ---------- Panels ----------
-    const isPanel = (a, i) => a.losses[i] <= Math.max(0, number('sunMaxLoss', 10)) / 100 + 1e-9;
+    const isPanel = (a, i) => a.losses[i] <= maxLoss();
     const facing = n => {
         const tilt = Math.acos(Math.min(1, n[1])) / RAD;
         const az = ((Math.atan2(n[0], -n[2]) / RAD + heading()) % 360 + 360) % 360;
@@ -833,7 +1225,7 @@
         const id = ++arrayRun, button = $('sunPlace3d');
         const steps = sunSteps(MONTHS.map((_, i) => i + 1), year, ...site(), heading(), 0.5);
         let pause = performance.now();
-        for (const a of arrays.filter(x => !x.losses)) {
+        for (const a of filePanels.concat(arrays).filter(x => !x.losses)) {
             const losses = [];
             for (const cell of a.plan.cells) {
                 losses.push(panelLoss(tree, a.plan, cell, steps));
@@ -854,8 +1246,8 @@
     // The building's heading or the site changed: positions stand, shading does not.
     function reshadeSoon() {
         clearTimeout(reshadeTimer);
-        if (!arrays.length) return;
-        reshadeTimer = setTimeout(() => { arrays.forEach(a => { a.losses = null; }); shadeArrays(); }, 400);
+        if (!arrays.length && !filePanels.length) return;
+        reshadeTimer = setTimeout(() => { filePanels.concat(arrays).forEach(a => { a.losses = null; }); shadeArrays(); }, 400);
     }
 
     async function placePanels() {
@@ -899,13 +1291,14 @@
         view.panels = new THREE.Group();
         view.building.add(view.panels);
         view.dirty = true;
+        showFilePanels();
         const ready = arrays.filter(a => a.losses);
         $('sunPanelResults').style.display = ready.length ? '' : 'none';
         if (!ready.length) return;
 
         const cfg = RoofLayout.readConfig();
         const map = view.panelMap || (view.panelMap = panelTexture());
-        const lift = Math.max(0.1, radius * 0.003 + 0.06); // above the roof and above the shading map
+        const lift = 0.1; // above the roof and above the shading map
         const layouts = ready.map(a => {
             const { plan } = a;
             const on = plan.cells.filter((_, i) => isPanel(a, i));
@@ -944,7 +1337,7 @@
 
     // Panel size or mounting may have been changed on the roof layout tab meanwhile.
     function syncConfig() {
-        if (!arrays.length) return;
+        if (!arrays.length) { if (filePanels.length) showArrays(); return; }
         const cfg = RoofLayout.readConfig(), key = JSON.stringify(cfg);
         if (key !== arrayConfig) {
             arrayConfig = key;
@@ -1061,16 +1454,24 @@
         $('sunHour').addEventListener('input', e => { hour = +e.target.value; setPlaying(false); updateSun(); });
         $('sunMonths').addEventListener('click', e => {
             const i = Array.from($('sunMonths').children).indexOf(e.target);
-            if (i < 0) return;
-            month = i + 1;
+            if (i >= 0) setMonth(i + 1);
+        });
+        const setMonth = m => {
+            month = m;
             if ($('sunPeriod').value === 'month') clearResults();
             updateSun();
+        };
+        $('sunPeaks').addEventListener('click', e => {
+            const bar = e.target.closest('[data-month]');
+            if (bar) setMonth(+bar.dataset.month);
         });
+        $('sunAllPaths').addEventListener('change', updateSun);
         const setPlaying = on => { playing = on; $('sunPlay').textContent = on ? 'หยุด' : 'เล่น'; };
         $('sunPlay').addEventListener('click', () => setPlaying(!playing));
         $('sunRun').addEventListener('click', analyse);
         $('sunColour').addEventListener('change', () => { if (results) showResults(); });
-        ['sunPeriod', 'sunMinHeight'].forEach(id => $(id).addEventListener('change', clearResults));
+        ['sunPeriod', 'sunMinHeight', 'sunMinPatch'].forEach(id => $(id).addEventListener('change', clearResults));
+        $('sunMinHeight').addEventListener('change', () => { if (tree) detectPanels(); });
         $('sunHideHeat').addEventListener('click', clearResults);
         $('sunPlace3d').addEventListener('click', placePanels);
         $('sunMaxLoss').addEventListener('change', () => { if (view) showArrays(); });
@@ -1079,6 +1480,18 @@
             if (!b) return;
             arrays.splice(+b.dataset.array, 1);
             showArrays();
+        });
+        $('sunFileList').addEventListener('click', e => {
+            const b = e.target.closest('[data-block]');
+            if (!b) return;
+            filePanels.splice(+b.dataset.block, 1);
+            clearResults();
+            showArrays();
+        });
+        $('sunPanelFigure').addEventListener('change', () => { if (view && tree) paintFilePanels(); });
+        $('sunFileUse').addEventListener('click', () => {
+            $('kwpInput').value = +fileKwp.toFixed(3);
+            $('sunFileNote').textContent = 'ใส่ค่าในหน้า Input Data แล้ว กด Run เพื่อคำนวณใหม่';
         });
         $('sunExcel').addEventListener('click', () => RoofLayout.downloadMaterials(panelRows));
         $('sunUseKwp').addEventListener('click', () => {

@@ -1,7 +1,7 @@
 // Run with: node --test
 const test = require('node:test');
 const assert = require('node:assert');
-const { daylight, sunPosition, sunVector, buildTree, castRay, sampleRoof, sunSteps, exposure, planPanels, panelLoss } = require('../sun-3d.js');
+const { solarNoon, daylight, sunPosition, sunVector, buildTree, castRay, roofSurface, findPanels, withoutPanels, sunSteps, exposure, planPanels, panelLoss, shadedShare } = require('../sun-3d.js');
 
 const near = (a, b, tol) => assert.ok(Math.abs(a - b) <= tol, `${a} is not within ${tol} of ${b}`);
 
@@ -39,6 +39,15 @@ test('daylight matches the hour-angle formula for Bangkok', () => {
     near(december.rise, 12.268 - 5.657, 0.05); near(december.set, 12.268 + 5.657, 0.05);
 });
 
+test('monthly peaks: lowest in December, and north of Bangkok in midsummer', () => {
+    const peaks = Array.from({ length: 12 }, (_, i) => solarNoon(2026, i + 1, 15, 13.75, 100.5));
+    const heights = peaks.map(p => p.altitude);
+    assert.strictEqual(heights.indexOf(Math.min(...heights)), 11);
+    near(heights[11], 90 - 13.75 - 23.27, 0.1);
+    const north = peaks.map(p => p.azimuth < 90 || p.azimuth > 270);
+    assert.deepStrictEqual(north.map((n, i) => n ? i + 1 : 0).filter(Boolean), [5, 6, 7, 8]);
+});
+
 test('turning the building turns the sun the other way', () => {
     const east = { altitude: 0, azimuth: 90 };
     const [x, , z] = sunVector(east, 0);
@@ -70,9 +79,9 @@ test('tree ray casts agree with checking every triangle', () => {
 
 test('an open flat roof has no shading loss', () => {
     const tree = buildTree(new Float32Array(flat(0, 10, 0, 10, 5).concat(flat(-1, 11, -1, 11, 0))));
-    const { points } = sampleRoof(tree, 2, 200);
-    near(points.reduce((a, p) => a + p.area, 0), 100, 25);
-    const e = exposure(tree, points[0], sunSteps([4], 2026, 13.75, 100.5, 0, 0.5));
+    const { faces } = roofSurface(tree, 2, 4, 200);
+    near(faces.reduce((a, f) => a + f.area, 0), 100, 1e-3);
+    const e = exposure(tree, { p: [5, 5, 5], n: [0, 1, 0] }, sunSteps([4], 2026, 13.75, 100.5, 0, 0.5));
     assert.strictEqual(e.loss, 0);
     near(e.hours, 12, 0.8);
 });
@@ -92,8 +101,8 @@ test('a tall wall to the west removes the afternoon only', () => {
 
 test('low surfaces and walls are not counted as roof', () => {
     const tree = buildTree(new Float32Array(flat(0, 10, 0, 10, 0).concat(flat(0, 5, 0, 10, 6))));
-    const { points } = sampleRoof(tree, 2, 400);
-    assert.ok(points.length > 0 && points.every(p => p.p[1] === 6));
+    const { vertices, faces } = roofSurface(tree, 2, 4, 400);
+    assert.ok(faces.length > 0 && vertices.every(v => v.p[1] === 6));
 });
 
 // ---------- Panels ----------
@@ -154,4 +163,104 @@ test('panels beside a tall block lose more than panels far from it', () => {
     const loss = c => panelLoss(tree, plan, plan.cells.reduce((a, b) => (b.center[0] < a.center[0]) === c ? b : a), steps);
     assert.ok(loss(true) > 0.3);
     assert.ok(loss(false) < 0.1);
+});
+
+// ---------- Roof surfaces ----------
+// Low-poly ball like the trees in SketchUp models
+const ball = (cx, cy, cz, r, around = 10, up = 6) => {
+    const at = (i, j) => {
+        const a = i / around * 2 * Math.PI, b = j / up * Math.PI;
+        return [cx + r * Math.sin(b) * Math.cos(a), cy + r * Math.cos(b), cz + r * Math.sin(b) * Math.sin(a)];
+    };
+    const out = [];
+    for (let i = 0; i < around; i++) for (let j = 0; j < up; j++) out.push(...quad(at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)));
+    return out;
+};
+const roofArea = tree => roofSurface(tree, 2, 4, 2000).faces.reduce((a, f) => a + f.area, 0);
+
+test('trees are left out, and a roof under a tree still counts', () => {
+    const house = box(0, 20, 0, 10, 0, 6);
+    near(roofArea(treeOf(house, ball(35, 7, 5, 4.5))), 200, 0.01);
+    near(roofArea(treeOf(house, ball(10, 13, 5, 4.5))), 200, 0.01);
+});
+
+test('floors under a roof, and doubled faces, are not counted twice', () => {
+    near(roofArea(treeOf(box(0, 20, 0, 10, 0, 6), flat(1, 19, 1, 9, 3))), 200, 0.01);
+    near(roofArea(treeOf(flat(0, 20, 0, 10, 6), flat(0, 20, 0, 10, 6), flat(0, 1, 0, 1, 0))), 200, 0.01);
+});
+
+test('the coloured surface lies exactly on a sloped roof and faces up', () => {
+    const slope = quad([0, 0, 6], [20, 0, 6], [20, 8, 0], [0, 8, 0]);
+    const { vertices, faces } = roofSurface(buildTree(new Float32Array(slope)), 0, 4, 500);
+    near(faces.reduce((a, f) => a + f.area, 0), 200, 1e-3);
+    vertices.forEach(({ p: [x, y, z] }) => { near(0.6 * y + 0.8 * z, 4.8, 1e-5); assert.ok(x >= 0 && x <= 20); });
+    faces.forEach(({ v }) => {
+        const [a, b, c] = v.map(i => vertices[i].p);
+        assert.ok((b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]) > 0);
+    });
+});
+
+// ---------- Panels drawn in the model ----------
+// Modules with thickness on a roof tilted about the x axis; every other one is wound backwards
+const module3d = (x, s, tilt, w = 1.134, h = 2.278, lift = 0.1, thick = 0.035) => {
+    const c = Math.cos(tilt), k = Math.sin(tilt);
+    const at = (a, b, up) => [a, 6 + b * k + up * c, -b * c + up * k];
+    const [t, u] = [lift + thick, lift];
+    const ring = up => [at(x, s, up), at(x + w, s, up), at(x + w, s + h, up), at(x, s + h, up)];
+    const top = ring(t), low = ring(u), out = [...quad(...top), ...quad(...low.slice().reverse())];
+    for (let i = 0; i < 4; i++) out.push(...quad(low[i], low[(i + 1) % 4], top[(i + 1) % 4], top[i]));
+    return out;
+};
+const slopedRoof = (tilt, size) => {
+    const c = Math.cos(tilt), k = Math.sin(tilt);
+    return quad([0, 6, 0], [size, 6, 0], [size, 6 + size * k, -size * c], [0, 6 + size * k, -size * c]);
+};
+const twoBlocks = tilt => {
+    const parts = [slopedRoof(tilt, 14), flat(-20, 20, -20, 20, 0)];
+    [1, 6].forEach(s => [0, 1, 2, 3].forEach(i => [0, 1].forEach(j => parts.push(module3d(1 + i * 1.154, s + j * 2.298, tilt)))));
+    return parts;
+};
+
+test('panels in the model are found, flat or tilted, in their blocks', () => {
+    for (const tilt of [0, 0.1, 0.5]) {
+        const blocks = findPanels(treeOf(...twoBlocks(tilt)), 2);
+        assert.deepStrictEqual(blocks.map(b => b.cells.length), [8, 8]);
+        blocks.forEach(b => { near(b.w, 1.134, 0.002); near(b.h, 2.278, 0.002); near(b.n[1], Math.cos(tilt), 1e-4); });
+    }
+});
+
+test('other flat things are not taken for panels', () => {
+    const roof = flat(0, 20, 0, 20, 6);
+    assert.strictEqual(findPanels(treeOf(roof, flat(1, 2.1, 1, 3.2, 6.1)), 2).length, 0, 'a single hatch');
+    assert.strictEqual(findPanels(treeOf(roof, flat(1, 2, 1, 2, 6.1), flat(4, 5, 1, 2, 6.1)), 2).length, 0, 'square skylights');
+    assert.strictEqual(findPanels(treeOf(roof, flat(1, 2.1, 1, 3.2, 3), flat(4, 5.1, 1, 3.2, 3)), 2).length, 0, 'tables indoors');
+    assert.strictEqual(findPanels(treeOf(roof, flat(31, 32.1, 1, 3.2, 0.1), flat(34, 35.1, 1, 3.2, 0.1)), 2).length, 0, 'paving');
+    assert.strictEqual(findPanels(treeOf(box(0, 20, 0, 10, 0, 6), ball(35, 7, 5, 4.5)), 2).length, 0, 'a tree');
+});
+
+test('taking the panels away leaves the bare roof', () => {
+    const tree = treeOf(...twoBlocks(0.1)), blocks = findPanels(tree, 2);
+    const bare = withoutPanels(tree, blocks);
+    assert.strictEqual(bare.tri.length / 9, 4);
+    near(roofArea(bare), 14 * 14, 0.05);
+});
+
+test('a panel beside a wall loses more than one in the open', () => {
+    const blocks = findPanels(treeOf(...twoBlocks(0), box(5.7, 6, -14, 0, 6, 9)), 2);
+    const tree = treeOf(...twoBlocks(0), box(5.7, 6, -14, 0, 6, 9));
+    const steps = sunSteps([3], 2026, 13.75, 100.5, 0, 0.5);
+    const losses = blocks[0].cells.map(c => ({ x: c.center[0], loss: panelLoss(tree, blocks[0], c, steps) })).sort((a, b) => a.x - b.x);
+    assert.ok(losses[7].loss > losses[0].loss + 0.05);
+});
+
+test('the share of a panel in shadow follows the sun', () => {
+    // A 3 m wall along x = 0, panel from x = 1 to 2: with the sun at 45 degrees over the wall the shadow ends at x = 3
+    const tree = treeOf(flat(-5, 9, -5, 5, 0), quad([0, 0, -5], [0, 0, 5], [0, 3, 5], [0, 3, -5]));
+    const plan = { u: [1, 0, 0], v: [0, 0, -1], n: [0, 1, 0], w: 1, h: 2 }, cell = { center: [1.5, 0, 0] };
+    const from = degrees => [-Math.cos(degrees * Math.PI / 180), Math.sin(degrees * Math.PI / 180), 0];
+    assert.strictEqual(shadedShare(tree, plan, cell, from(45), 10, 4), 1);
+    assert.strictEqual(shadedShare(tree, plan, cell, from(80), 10, 4), 0);
+    // The shadow edge, at the 7 cm test height, falls at x = 1.5
+    near(shadedShare(tree, plan, cell, from(Math.atan2(2.93, 1.5) * 180 / Math.PI), 10, 4), 0.5, 1e-9);
+    assert.strictEqual(shadedShare(tree, plan, cell, [0, -1, 0], 10, 4), 1);
 });

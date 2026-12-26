@@ -1016,6 +1016,10 @@
                         <label for="sunMinHeight">นับผิวที่สูงกว่า (ม.)<span class="hint">ตัดพื้นและถนนออก</span></label>
                         <input type="number" id="sunMinHeight" value="2" min="0" step="0.5">
                     </div>
+                    <div class="control-group">
+                        <label for="sunMinPatch">ผิวเรียบอย่างน้อย (ม²)<span class="hint">ตัดของชิ้นเล็กออก · ต้นไม้ถูกตัดให้เอง</span></label>
+                        <input type="number" id="sunMinPatch" value="4" min="0" step="1">
+                    </div>
                     <button type="button" class="btn-primary sun-run" id="sunRun">วิเคราะห์เงาบนหลังคา</button>
                 </div>
 
@@ -1036,7 +1040,22 @@
                             <div class="sun-daylight" id="sunDaylight"></div>
                             <div class="time-segment sun-months" id="sunMonths" role="group" aria-label="เดือน"></div>
                         </div>
+                        <label class="sun-check"><input type="checkbox" id="sunAllPaths" checked> แสดงเส้นทางแดดครบ 12 เดือน</label>
+                        <div class="sun-panel-mode" id="sunPanelMode" style="display: none;">
+                            <label for="sunPanelFigure">ตัวเลขบนแผง</label>
+                            <select id="sunPanelFigure">
+                                <option value="now" selected>เงาตอนนี้ (ตามเวลา)</option>
+                                <option value="year">เสียแสงทั้งปี</option>
+                            </select>
+                            <span id="sunPanelNow"></span>
+                        </div>
                         <div class="sun-probe" id="sunProbe" role="status"></div>
+                    </section>
+
+                    <section class="chart-card sun-peak-card">
+                        <div class="sun-head"><b>มุมแดดสูงสุดรายเดือน</b><span id="sunPeakNote"></span></div>
+                        <div class="sun-peaks" id="sunPeaks" role="group" aria-label="มุมแดดสูงสุดรายเดือน"></div>
+                        <p class="page-sub">วัดจากขอบฟ้า วันที่ 15 ของเดือน · 90° คือตรงศีรษะ · แตะแท่งเพื่อเปลี่ยนเดือน</p>
                     </section>
                     <div id="sunResults" style="display: none;">
                         <div class="sun-legend">
@@ -1048,6 +1067,17 @@
                             <button type="button" class="btn-ghost" id="sunHideHeat">ซ่อนสี</button>
                         </div>
                         <div id="sunMetrics" class="metrics"></div>
+                    </div>
+
+                    <div class="calculation-details sun-place" id="sunFilePanels" style="display: none;">
+                        <h3>แผงที่มากับไฟล์</h3>
+                        <p class="page-sub">ตรวจจับจากแผ่นสี่เหลี่ยมขนาดเท่าแผงโซลาร์ · ค่าในกรอบนี้คิดทั้งปี · สีเขียวบนแผงคือเงาไม่เกินเกณฑ์ "เงาบังได้ไม่เกิน" ด้านล่าง · โหมดเงาตอนนี้: สีส้มโดนเงาบางส่วน สีแดงเกินครึ่งแผง</p>
+                        <div id="sunFileMetrics" class="metrics sun-panel-metrics"></div>
+                        <div id="sunFileList"></div>
+                        <div class="roof-use">
+                            <button type="button" class="btn-ghost" id="sunFileUse">ใช้ kWp นี้เป็น System Size</button>
+                            <span class="page-sub" id="sunFileNote" role="status">กำลังวัตต์ต่อแผงใช้ค่าจากแท็บ 06</span>
+                        </div>
                     </div>
 
                     <div class="calculation-details sun-place">
