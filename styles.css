@@ -190,6 +190,9 @@ small {
     display: flex;
     gap: 22px;
     margin-left: 4px;
+    min-width: 0;
+    overflow-x: auto; /* seven tabs are wider than a phone: scroll the bar, not the page */
+    scrollbar-width: none;
 }
 
 .tab-btn {
@@ -1272,6 +1275,457 @@ table.pvsyst-table tr.total-row td:first-child {
     }
 }
 
+/* ---------- Roof layout tab ---------- */
+.roof-metrics {
+    margin-bottom: 16px;
+}
+
+.roof-layout {
+    display: grid;
+    grid-template-columns: 320px minmax(0, 1fr);
+    gap: 16px;
+    align-items: start;
+}
+
+/* Narrow screens: show the drawing first, the inputs under it */
+@media (max-width: 860px) {
+    .roof-layout {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .roof-results {
+        order: -1;
+    }
+}
+
+.roof-item {
+    padding: 10px 0 12px;
+    border-bottom: 1px solid var(--border);
+}
+
+.roof-item:first-child {
+    padding-top: 0;
+}
+
+.roof-item-head {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.roof-item-head input {
+    flex: 1;
+    min-width: 0;
+}
+
+.roof-fields {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+}
+
+.roof-fields input,
+.roof-fields select {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    margin-top: 4px;
+}
+
+.roof-add {
+    width: 100%;
+    margin: 12px 0 6px;
+}
+
+.roof-inputs .panel-section-title {
+    margin-top: 14px;
+}
+
+.roof-status {
+    margin-bottom: 12px;
+}
+
+.roof-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 16px;
+    margin-bottom: 10px;
+    font-size: 12px;
+    color: var(--text-3);
+}
+
+.roof-toolbar label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.roof-key {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--teal);
+}
+
+.roof-key.is-end {
+    background: var(--amber);
+}
+
+.roof-card-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 4px 12px;
+    padding: 4px 4px 10px;
+    font-size: 12.5px;
+    color: var(--text-3);
+}
+
+.roof-card-head b {
+    color: var(--text);
+}
+
+.roof-svg {
+    display: block;
+    width: 100%;
+    max-height: 620px;
+}
+
+.roof-svg rect {
+    vector-effect: non-scaling-stroke;
+}
+
+.roof-outline {
+    fill: var(--surface-3);
+    stroke: var(--border-strong);
+}
+
+.roof-margin {
+    fill: none;
+    stroke: var(--text-3);
+    stroke-dasharray: 4 4;
+}
+
+.roof-slot {
+    cursor: pointer;
+}
+
+.roof-slot rect {
+    fill: #17406D;
+    stroke: var(--sky);
+    stroke-width: 1;
+}
+
+.roof-slot text {
+    fill: #fff;
+    font-family: var(--font-mono);
+    text-anchor: middle;
+    dominant-baseline: central;
+    pointer-events: none;
+}
+
+.roof-slot.is-empty rect,
+.roof-slot.is-blocked rect {
+    fill: transparent;
+    stroke: var(--text-3);
+    stroke-dasharray: 3 3;
+}
+
+.roof-slot.is-blocked text {
+    fill: var(--danger);
+}
+
+.roof-slot:hover rect {
+    stroke: var(--amber);
+}
+
+.roof-clamp-end,
+.roof-clamp-mid {
+    fill: var(--amber);
+    pointer-events: none;
+}
+
+.roof-clamp-mid {
+    fill: var(--teal);
+}
+
+table.roof-bom th:nth-child(-n+2),
+table.roof-bom td:nth-child(-n+2),
+table.roof-bom th:last-child,
+table.roof-bom td:last-child {
+    text-align: left;
+}
+
+.roof-note {
+    margin-top: 10px;
+}
+
+.roof-use {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-top: 12px;
+}
+
+/* ---------- 3D sun and shadow tab ---------- */
+.sun-view {
+    height: 520px;
+    border-radius: var(--radius);
+    overflow: hidden;
+    background: var(--surface-2);
+}
+
+.sun-view canvas {
+    display: block;
+    touch-action: none;
+}
+
+.sun-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 4px 12px;
+    padding: 4px 4px 10px;
+    font-size: 12.5px;
+    color: var(--text-3);
+}
+
+.sun-head b {
+    color: var(--text);
+}
+
+.sun-status {
+    margin: 10px 0 6px;
+}
+
+.sun-controls {
+    display: grid;
+    gap: 10px;
+    padding: 12px 4px 4px;
+}
+
+.sun-time {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+}
+
+.sun-time > button {
+    width: 76px;
+}
+
+/* --at, --rise, --set and --p run 0 to 1 along the slider; the thumb is 16px wide, so its
+   centre travels from 8px to 8px short of the end */
+.sun-track {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    padding-top: 28px;
+}
+
+.sun-track input[type="range"] {
+    display: block;
+    height: 20px;
+    margin: 0;
+}
+
+.sun-bubble {
+    position: absolute;
+    top: 0;
+    left: clamp(34px, calc(8px + var(--at, 0) * (100% - 16px)), calc(100% - 34px));
+    transform: translateX(-50%);
+    padding: 2px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--amber);
+    color: #1a1206;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+.sun-daybar {
+    height: 4px;
+    margin: 4px 8px 0;
+    border-radius: 2px;
+    background: linear-gradient(90deg,
+        var(--border-strong) calc(var(--rise, 0) * 100%), var(--amber) calc(var(--rise, 0) * 100%),
+        var(--amber) calc(var(--set, 1) * 100%), var(--border-strong) calc(var(--set, 1) * 100%));
+}
+
+.sun-ticks {
+    position: relative;
+    height: 26px;
+}
+
+.sun-ticks button {
+    position: absolute;
+    top: 0;
+    left: calc(8px + var(--p) * (100% - 16px));
+    transform: translateX(-50%);
+    width: auto;
+    height: 26px;
+    padding: 6px 2px 0;
+    border: 0;
+    background: none;
+    color: var(--text-3);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 500;
+}
+
+.sun-ticks button:hover {
+    color: var(--amber);
+}
+
+.sun-daylight {
+    padding: 0 4px;
+    font-size: 12px;
+    color: var(--text-3);
+}
+
+.tab-page input[type="range"] {
+    flex: 1;
+    width: 100%;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    accent-color: var(--amber);
+}
+
+.sun-months {
+    display: grid;
+    grid-template-columns: repeat(12, 1fr);
+}
+
+.sun-months button {
+    padding-left: 2px;
+    padding-right: 2px;
+}
+
+.sun-slider {
+    padding: 7px 0;
+}
+
+.sun-heading-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.sun-heading-row label {
+    flex: 1;
+}
+
+.sun-heading-row input {
+    width: 76px;
+}
+
+.sun-heading-row button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+}
+
+.sun-heading-note {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+    font-size: 11.5px;
+    color: var(--text-3);
+}
+
+.sun-slider input:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.sun-probe {
+    padding: 8px 4px 2px;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--text-2);
+}
+
+.sun-inputs .panel-section-title {
+    margin-top: 14px;
+}
+
+.sun-run {
+    width: 100%;
+    margin-top: 10px;
+}
+
+.sun-legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 12px;
+    font-size: 12px;
+    color: var(--text-2);
+}
+
+.sun-legend i {
+    flex: 0 1 180px;
+    height: 10px;
+    border-radius: 5px;
+    background: linear-gradient(90deg, #2b1055, #7b2382, #c73e6b, #f57d3f, #fcc63d, #fdf6b0);
+}
+
+.sun-legend button {
+    margin-left: auto;
+}
+
+.sun-place-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 12px;
+    margin-top: 12px;
+}
+
+.sun-place-row label select,
+.sun-place-row label input {
+    display: block;
+    margin-top: 4px;
+}
+
+.sun-array {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 0;
+    font-size: 12.5px;
+    color: var(--text-2);
+    border-bottom: 1px solid var(--border);
+}
+
+.sun-panel-metrics {
+    margin: 14px 0;
+}
+
+@media (max-width: 860px) {
+    .sun-view {
+        height: 360px;
+    }
+
+    .sun-months {
+        grid-template-columns: repeat(6, 1fr);
+    }
+
+    .sun-ticks .is-minor {
+        display: none;
+    }
+}
+
 /* ---------- 12. Alerts ---------- */
 .alert {
     border-radius: var(--radius);
@@ -1305,12 +1759,13 @@ table.pvsyst-table tr.total-row td:first-child {
     .tab-nav {
         width: 100%;
         margin: 0;
-        gap: 0;
+        gap: 14px;
     }
 
     .tab-btn {
-        flex: 1;
+        flex: 1 0 auto;
         padding: 10px 4px;
+        white-space: nowrap;
         text-align: center;
     }
 
@@ -1451,5 +1906,31 @@ table.pvsyst-table tr.total-row td:first-child {
         height: auto !important;
         overflow: visible !important;
         visibility: visible !important;
+    }
+}
+
+/* The roof tab prints on its own, from its own PDF button; the 3D tab is screen-only */
+@media print {
+    #tab-sun,
+    body:not(.print-roof) #tab-roof,
+    body.print-roof .tab-page:not(#tab-roof),
+    body.print-roof .roof-inputs,
+    body.print-roof .roof-toolbar,
+    body.print-roof .roof-use {
+        display: none !important;
+    }
+
+    body.print-roof .roof-layout {
+        display: block;
+    }
+
+    .roof-card {
+        break-inside: avoid;
+    }
+
+    .roof-svg {
+        max-height: 420px;
+        print-color-adjust: exact;
+        -webkit-print-color-adjust: exact;
     }
 }
