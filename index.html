@@ -30,6 +30,8 @@
                 <button class="tab-btn" onclick="switchTab('tab-finance', event)"><span class="step">03</span>Finance</button>
                 <button class="tab-btn" onclick="switchTab('tab-plant', event)"><span class="step">04</span>Plant Report</button>
                 <button class="tab-btn" onclick="switchTab('tab-plot', event)"><span class="step">05</span>กราฟดิบ</button>
+                <button class="tab-btn" id="roofTabBtn" onclick="switchTab('tab-roof', event)"><span class="step">06</span>ผังหลังคา</button>
+                <button class="tab-btn" id="sunTabBtn" onclick="switchTab('tab-sun', event)"><span class="step">07</span>แสงเงา 3D</button>
             </nav>
         </div>
     </header>
@@ -384,17 +386,25 @@
                     <div class="upload-body">
                         <div id="pvsystDropzone" class="dropzone">
                             <span class="dropzone-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"></path></svg></span>
-                            <p class="dropzone-title">ลากไฟล์ PVSyst (.csv / .txt / .xlsx) หรือคลิกเลือกไฟล์</p>
+                            <p class="dropzone-title">ลากไฟล์ Hourly CSV (.csv / .xlsx) หรือคลิกเลือกไฟล์</p>
                             <p class="dropzone-sub">ดึงข้อมูลการผลิต <b>E_Grid (kW)</b> รายชั่วโมงจาก Simulation จริง</p>
                             <button type="button" class="btn-browse-file" onclick="document.getElementById('pvsystFileInput').click();">☀️ คลิกเลือกไฟล์ PVSyst</button>
                         </div>
-                        <input type="file" id="pvsystFileInput" accept=".csv,.txt,.xlsx,.xls" style="display: none;">
+                        <input type="file" id="pvsystFileInput" multiple accept=".csv,.txt,.xlsx,.xls,.pdf" style="display: none;">
+                        <div id="pvsystReportDropzone" class="dropzone">
+                            <span class="dropzone-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><path d="M14 2v6h6M8 13h8M8 17h8"></path></svg></span>
+                            <p class="dropzone-title">ลากไฟล์ PVsyst Report (.pdf) หรือคลิกเลือกไฟล์</p>
+                            <p class="dropzone-sub">เติม <b>System Size, Inverter Limit, PSH</b> และตาราง <b>Balances</b> (GlobInc, T_Amb, EArray, PR) จากรายงาน</p>
+                            <button type="button" class="btn-browse-file" onclick="document.getElementById('pvsystReportInput').click();">📄 คลิกเลือก PDF Report</button>
+                        </div>
+                        <input type="file" id="pvsystReportInput" accept=".pdf" style="display: none;">
                         <div>
                             <!-- background/color/border are toggled by app.js (updatePVSystUI) -->
                             <div id="pvsystStatus" class="status-box"
                                 style="background: #fef9c3;">
                                 ℹ️ ยังไม่ได้นำเข้าไฟล์ PVSyst (ระบบกำลังใช้ข้อมูลแสง PVGIS รายชั่วโมง)
                             </div>
+                            <div id="pvsystReportStatus" class="status-box" style="display: none; margin-top: 6px;"></div>
                             <div id="pvsystInfoBox" class="info-box">
                                 <div class="info-box-head">
                                     <strong>ข้อมูล PVSyst Simulation:</strong>
@@ -439,10 +449,6 @@
                     <div class="control-group">
                         <label>Inverter Limit (kW):</label>
                         <input type="number" id="invInput" value="500" min="0" step="50">
-                    </div>
-                    <div class="control-group">
-                        <label for="solarPeakRatioInput">Peak Ratio (% ของ kWp)<span class="hint">กำลังสูงสุดตอนเที่ยง · ทั่วไป 80–90% · กำหนดว่าจะชน Inverter Limit เมื่อไหร่</span></label>
-                        <input type="number" id="solarPeakRatioInput" value="85" min="35" max="95" step="1" onchange="updateDashboard()">
                     </div>
                     <div class="control-group">
                         <label for="solarPshInput">PSH (ชม./วัน)<span class="hint">ชั่วโมงแดดเต็มกำลังสุทธิ · กำหนดพลังงานต่อวัน = kWp × PSH</span></label>
@@ -580,6 +586,7 @@
                 <div>
                     <h2 class="page-title">Finance</h2>
                     <p class="page-sub">ผลการวิเคราะห์ความคุ้มค่า · Solar only เทียบ Solar + BESS</p>
+                    <p class="page-sub" id="financeBasis"></p>
                 </div>
                 <div class="page-actions">
                     <button id="exportBtn" class="btn-secondary" onclick="exportPage()">Export หน้านี้ (ส่งลูกค้า)</button>
@@ -691,11 +698,12 @@
                 </div>
                 <p class="legend-note">
                     <b>Legends:</b><br>
-                    GlobInc: Global incident irradiation in coll. plane (from PVGIS)<br>
-                    T_Amb: Ambient Temperature (from PVGIS)<br>
-                    EArray: Effective energy at the output of the array (Calculated via PR before clipping)<br>
-                    E_Grid: Energy injected into grid (Calculated with Clipping/Inverter limit)<br>
-                    PR: Performance Ratio
+                    GlobInc: Global incident irradiation in coll. plane<br>
+                    T_Amb: Ambient Temperature<br>
+                    EArray: Effective energy at the output of the array<br>
+                    E_Grid: Energy injected into grid<br>
+                    PR: Performance Ratio<br>
+                    โหมด PVSyst ใช้ค่าจาก PDF Report ถ้ายังไม่ได้ใส่จะแสดง —
                 </p>
             </div>
 
@@ -819,9 +827,301 @@
             </div>
         </div><!-- end tab-plot -->
 
+        <!-- Tab 6: roof layout + bill of materials (roof-layout.js) -->
+        <div id="tab-roof" class="tab-page">
+            <div class="page-head">
+                <div>
+                    <h2 class="page-title">ผังหลังคา</h2>
+                    <p class="page-sub">วางแผงบนหลังคาและนับวัสดุสำหรับใบเสนอราคา · ไม่กระทบการคำนวณหน้าอื่น</p>
+                </div>
+                <div class="page-actions">
+                    <button type="button" class="btn-secondary" id="roofExcel">รายการวัสดุ (Excel)</button>
+                    <button type="button" class="btn-ghost" id="roofPrint">PDF</button>
+                </div>
+            </div>
+
+            <div id="roofMetrics" class="metrics roof-metrics"></div>
+
+            <div class="roof-layout">
+                <div class="panel roof-inputs">
+                    <h4><span class="accent" style="background: #58A6FF;"></span>หลังคา</h4>
+                    <div id="roofList"></div>
+                    <button type="button" class="btn-ghost roof-add" id="roofAdd">+ เพิ่มหลังคา</button>
+                        <div class="control-group">
+                            <label for="roofTarget">จำนวนแผงที่ต้องการ<span class="hint">ใส่ 0 คือวางให้เต็มหลังคา · เติมหลังคาแรกก่อน</span></label>
+                            <input type="number" id="roofTarget" value="0" min="0" step="1">
+                        </div>
+
+                    <div class="panel-section-title">แผงโซลาร์</div>
+                        <div class="control-group">
+                            <label for="roofPanelWp">กำลังแผง (Wp)</label>
+                            <input type="number" id="roofPanelWp" value="625" min="1" step="5">
+                        </div>
+                        <div class="control-group">
+                            <label for="roofPanelWidth">ด้านสั้น (มม.)</label>
+                            <input type="number" id="roofPanelWidth" value="1134" min="100" step="1">
+                        </div>
+                        <div class="control-group">
+                            <label for="roofPanelLength">ด้านยาว (มม.)</label>
+                            <input type="number" id="roofPanelLength" value="2380" min="100" step="1">
+                        </div>
+                        <div class="control-group">
+                            <label for="roofGap">ช่องว่างระหว่างแผง (มม.)</label>
+                            <input type="number" id="roofGap" value="20" min="0" step="5">
+                        </div>
+                        <div class="control-group">
+                            <label for="roofMargin">ระยะเว้นขอบหลังคา (มม.)</label>
+                            <input type="number" id="roofMargin" value="200" min="0" step="50">
+                        </div>
+
+                    <div class="panel-section-title">ชุดยึด</div>
+                        <div class="control-group">
+                            <label for="roofSupports">จุดยึดต่อด้านยาว<span class="hint">จำนวนแคลมป์ต่อด้านยาวของแผงหนึ่งด้าน</span></label>
+                            <input type="number" id="roofSupports" value="3" min="1" step="1">
+                        </div>
+                        <div class="control-group">
+                            <label for="roofRailType">แบบราง</label>
+                            <select id="roofRailType">
+                                <option value="short" selected>รางสั้น</option>
+                                <option value="long">รางยาว</option>
+                            </select>
+                        </div>
+                        <div class="control-group" data-rail="short">
+                            <label for="roofShortRail">ความยาวรางสั้น (มม.)</label>
+                            <input type="number" id="roofShortRail" value="200" min="1" step="10">
+                        </div>
+                        <div class="control-group" data-rail="long">
+                            <label for="roofRailStock">ความยาวรางต่อเส้น (มม.)</label>
+                            <input type="number" id="roofRailStock" value="4200" min="100" step="100">
+                        </div>
+                        <div class="control-group" data-rail="long">
+                            <label for="roofFootSpacing">ระยะห่างขายึด (มม.)<span class="hint">ใช้ตามระยะแปจริง</span></label>
+                            <input type="number" id="roofFootSpacing" value="1200" min="100" step="100">
+                        </div>
+                        <div class="control-group" data-rail="long">
+                            <label for="roofRailOverhang">รางยื่นพ้นแผงข้างละ (มม.)</label>
+                            <input type="number" id="roofRailOverhang" value="100" min="0" step="10">
+                        </div>
+                </div>
+
+                <div class="roof-results">
+                    <div id="roofStatus" class="status-box is-warn roof-status" style="display: none;"></div>
+                    <div class="roof-toolbar">
+                        <span>คลิกตำแหน่งแผงเพื่อเว้นช่อง เช่น สกายไลต์หรือทางเดิน · คลิกซ้ำเพื่อคืน</span>
+                        <label><input type="checkbox" id="roofShowClamps" checked> แสดงแคลมป์
+                            <i class="roof-key is-end"></i>ริม <i class="roof-key is-mid"></i>กลาง</label>
+                    </div>
+                    <div id="roofDrawings"></div>
+                    <div class="calculation-details">
+                        <h3>รายการวัสดุ</h3>
+                        <div class="pvsyst-table-container">
+                            <table class="pvsyst-table roof-bom">
+                                <thead><tr><th>รายการ</th><th>รายละเอียด</th><th>จำนวน</th><th>หน่วย</th></tr></thead>
+                                <tbody id="roofBom"></tbody>
+                            </table>
+                        </div>
+                        <p class="page-sub roof-note">จำนวนประมาณการ ยังไม่รวมวัสดุสำรอง สายไฟ และอุปกรณ์ป้องกัน ให้ช่างตรวจกับหน้างานก่อนสั่งของ</p>
+                    </div>
+                    <div class="roof-use">
+                        <button type="button" class="btn-ghost" id="roofUseKwp">ใช้ kWp นี้เป็น System Size</button>
+                        <span class="page-sub" id="roofUseNote" role="status"></span>
+                    </div>
+                </div>
+            </div>
+        </div><!-- end tab-roof -->
+
+        <!-- Tab 7: 3D sun and shadow study (sun-3d.js) -->
+        <div id="tab-sun" class="tab-page">
+            <div class="page-head">
+                <div>
+                    <h2 class="page-title">แสงเงา 3D</h2>
+                    <p class="page-sub">นำเข้าอาคาร 3 มิติ แล้วดูเงาตามเดือนและเวลา · เป็นค่าประมาณ ไม่กระทบการคำนวณหน้าอื่น</p>
+                </div>
+            </div>
+
+            <div class="roof-layout">
+                <div class="panel sun-inputs">
+                    <h4><span class="accent" style="background: #FFB020;"></span>อาคาร</h4>
+                    <div id="sunDropzone" class="dropzone">
+                        <p class="dropzone-title">ลากไฟล์ 3 มิติมาวาง หรือคลิกเลือกไฟล์</p>
+                        <p class="dropzone-sub">.dae .3ds .obj .stl .glb .gltf · SketchUp ให้ Export เป็น .dae</p>
+                    </div>
+                    <input type="file" id="sunFile" accept=".dae,.3ds,.obj,.stl,.glb,.gltf" style="display: none;">
+                    <div id="sunStatus" class="status-box sun-status">กำลังเตรียมภาพ 3 มิติ…</div>
+                    <span id="sunSize" hidden></span>
+                    <div class="control-group">
+                        <label for="sunUnit">หน่วยในไฟล์</label>
+                        <select id="sunUnit">
+                            <option value="auto" selected>อัตโนมัติ</option>
+                            <option value="m">เมตร</option>
+                            <option value="cm">เซนติเมตร</option>
+                            <option value="mm">มิลลิเมตร</option>
+                            <option value="ft">ฟุต</option>
+                            <option value="in">นิ้ว</option>
+                        </select>
+                    </div>
+                    <div class="control-group">
+                        <label for="sunAxis">แกนตั้งของโมเดล<span class="hint">เปลี่ยนถ้าอาคารนอนตะแคง</span></label>
+                        <select id="sunAxis">
+                            <option value="auto" selected>อัตโนมัติ</option>
+                            <option value="z">แกน Z</option>
+                            <option value="y">แกน Y</option>
+                        </select>
+                    </div>
+                    <div class="sun-slider">
+                        <div class="sun-heading-row">
+                            <label for="sunHeadingNumber">ทิศอาคาร (°)</label>
+                            <input type="number" id="sunHeadingNumber" min="-180" max="180" step="1" value="0">
+                            <button type="button" class="btn-sm" id="sunHeadingLock"></button>
+                        </div>
+                        <input type="range" id="sunHeading" min="-180" max="180" step="any" value="0" aria-label="หมุนอาคาร">
+                        <span class="hint sun-heading-note"><span id="sunHeadingNote"></span>
+                            <button type="button" class="btn-sm" id="sunHeadingReset">กลับไปใช้ทิศตามไฟล์</button></span>
+                    </div>
+
+                    <div class="panel-section-title">ที่ตั้ง</div>
+                    <div class="control-group">
+                        <label for="sunPlace">จังหวัด</label>
+                        <select id="sunPlace">
+                            <option value="">กำหนดเอง</option>
+                            <option value="13.75,100.5" selected>กรุงเทพฯ</option>
+                            <option value="14.35,100.57">อยุธยา</option>
+                            <option value="13.36,100.98">ชลบุรี</option>
+                            <option value="12.68,101.28">ระยอง</option>
+                            <option value="14.97,102.1">นครราชสีมา</option>
+                            <option value="16.43,102.83">ขอนแก่น</option>
+                            <option value="18.79,98.98">เชียงใหม่</option>
+                            <option value="9.14,99.33">สุราษฎร์ธานี</option>
+                            <option value="7.01,100.47">หาดใหญ่</option>
+                        </select>
+                    </div>
+                    <div class="control-group">
+                        <label for="sunLat">ละติจูด</label>
+                        <input type="number" id="sunLat" value="13.75" min="-66" max="66" step="0.01">
+                    </div>
+                    <div class="control-group">
+                        <label for="sunLon">ลองจิจูด</label>
+                        <input type="number" id="sunLon" value="100.5" min="-180" max="180" step="0.01">
+                    </div>
+
+                    <div class="panel-section-title">วิเคราะห์เงาบนหลังคา</div>
+                    <div class="control-group">
+                        <label for="sunPeriod">ช่วงเวลา</label>
+                        <select id="sunPeriod">
+                            <option value="year" selected>เฉลี่ยทั้งปี</option>
+                            <option value="month">เดือนที่เลือก</option>
+                        </select>
+                    </div>
+                    <div class="control-group">
+                        <label for="sunMinHeight">นับผิวที่สูงกว่า (ม.)<span class="hint">ตัดพื้นและถนนออก</span></label>
+                        <input type="number" id="sunMinHeight" value="2" min="0" step="0.5">
+                    </div>
+                    <div class="control-group">
+                        <label for="sunMinPatch">ผิวเรียบอย่างน้อย (ม²)<span class="hint">ตัดของชิ้นเล็กออก · ต้นไม้ถูกตัดให้เอง</span></label>
+                        <input type="number" id="sunMinPatch" value="4" min="0" step="1">
+                    </div>
+                    <button type="button" class="btn-primary sun-run" id="sunRun">วิเคราะห์เงาบนหลังคา</button>
+                </div>
+
+                <div class="roof-results">
+                    <section class="chart-card sun-card">
+                        <div class="sun-head"><b id="sunClock"></b><span id="sunNow"></span></div>
+                        <div id="sunView" class="sun-view"></div>
+                        <div class="sun-controls">
+                            <div class="sun-time">
+                                <button type="button" class="btn-ghost" id="sunPlay">เล่น</button>
+                                <div class="sun-track" id="sunTrack">
+                                    <output class="sun-bubble" id="sunBubble" for="sunHour"></output>
+                                    <input type="range" id="sunHour" min="5" max="19" step="0.05" value="15" aria-label="เวลา">
+                                    <div class="sun-daybar" aria-hidden="true"></div>
+                                    <div class="sun-ticks" id="sunTicks"></div>
+                                </div>
+                            </div>
+                            <div class="sun-daylight" id="sunDaylight"></div>
+                            <div class="time-segment sun-months" id="sunMonths" role="group" aria-label="เดือน"></div>
+                        </div>
+                        <label class="sun-check"><input type="checkbox" id="sunAllPaths" checked> แสดงเส้นทางแดดครบ 12 เดือน</label>
+                        <div class="sun-panel-mode" id="sunPanelMode" style="display: none;">
+                            <label for="sunPanelFigure">ตัวเลขบนแผง</label>
+                            <select id="sunPanelFigure">
+                                <option value="now" selected>เงาตอนนี้ (ตามเวลา)</option>
+                                <option value="year">เสียแสงทั้งปี</option>
+                            </select>
+                            <span id="sunPanelNow"></span>
+                        </div>
+                        <div class="sun-probe" id="sunProbe" role="status"></div>
+                    </section>
+
+                    <section class="chart-card sun-peak-card">
+                        <div class="sun-head"><b>มุมแดดสูงสุดรายเดือน</b><span id="sunPeakNote"></span></div>
+                        <div class="sun-peaks" id="sunPeaks" role="group" aria-label="มุมแดดสูงสุดรายเดือน"></div>
+                        <p class="page-sub">วัดจากขอบฟ้า วันที่ 15 ของเดือน · 90° คือตรงศีรษะ · แตะแท่งเพื่อเปลี่ยนเดือน</p>
+                    </section>
+                    <div id="sunResults" style="display: none;">
+                        <div class="sun-legend">
+                            <select id="sunColour" aria-label="สีบนหลังคา">
+                                <option value="hours" selected>สีตามชั่วโมงแดด</option>
+                                <option value="loss">สีตามเงาบัง</option>
+                            </select>
+                            <span id="sunLegendLow"></span><i></i><span id="sunLegendHigh"></span>
+                            <button type="button" class="btn-ghost" id="sunHideHeat">ซ่อนสี</button>
+                        </div>
+                        <div id="sunMetrics" class="metrics"></div>
+                    </div>
+
+                    <div class="calculation-details sun-place" id="sunFilePanels" style="display: none;">
+                        <h3>แผงที่มากับไฟล์</h3>
+                        <p class="page-sub">ตรวจจับจากแผ่นสี่เหลี่ยมขนาดเท่าแผงโซลาร์ · ค่าในกรอบนี้คิดทั้งปี · สีเขียวบนแผงคือเงาไม่เกินเกณฑ์ "เงาบังได้ไม่เกิน" ด้านล่าง · โหมดเงาตอนนี้: สีส้มโดนเงาบางส่วน สีแดงเกินครึ่งแผง</p>
+                        <div id="sunFileMetrics" class="metrics sun-panel-metrics"></div>
+                        <div id="sunFileList"></div>
+                        <div class="roof-use">
+                            <button type="button" class="btn-ghost" id="sunFileUse">ใช้ kWp นี้เป็น System Size</button>
+                            <span class="page-sub" id="sunFileNote" role="status">กำลังวัตต์ต่อแผงใช้ค่าจากแท็บ 06</span>
+                        </div>
+                    </div>
+
+                    <div class="calculation-details sun-place">
+                        <h3>วางแผงบนหลังคา</h3>
+                        <p class="page-sub">คลิกผิวหลังคาในภาพ แล้วกดวางแผง · เว้นขอบและสิ่งกีดขวางให้เอง · ขนาดแผงและชุดยึดใช้ค่าจากแท็บ 06</p>
+                        <div class="sun-place-row">
+                            <label>แนวแผง
+                                <select id="sunPanelWay">
+                                    <option value="portrait" selected>แนวตั้ง</option>
+                                    <option value="landscape">แนวนอน</option>
+                                </select>
+                            </label>
+                            <label>เงาบังได้ไม่เกิน (%)
+                                <input type="number" id="sunMaxLoss" value="10" min="0" max="100" step="1">
+                            </label>
+                            <button type="button" class="btn-primary" id="sunPlace3d" disabled>วางแผงบนผิวที่เลือก</button>
+                        </div>
+                        <p class="page-sub" id="sunPanelNote" role="status"></p>
+                        <div id="sunPanelResults" style="display: none;">
+                            <div id="sunArrays"></div>
+                            <div id="sunPanelMetrics" class="metrics sun-panel-metrics"></div>
+                            <div class="pvsyst-table-container">
+                                <table class="pvsyst-table roof-bom">
+                                    <thead><tr><th>รายการ</th><th>รายละเอียด</th><th>จำนวน</th><th>หน่วย</th></tr></thead>
+                                    <tbody id="sunBom"></tbody>
+                                </table>
+                            </div>
+                            <div class="roof-use">
+                                <button type="button" class="btn-secondary" id="sunExcel">รายการวัสดุ (Excel)</button>
+                                <button type="button" class="btn-ghost" id="sunUseKwp">ใช้ kWp นี้เป็น System Size</button>
+                                <span class="page-sub" id="sunUseNote" role="status"></span>
+                            </div>
+                        </div>
+                    </div>
+                    <p class="page-sub roof-note">คิดเฉพาะแสงตรงในวันฟ้าใส วันที่ 15 ของเดือน ไม่รวมเมฆ แสงกระจาย และผลของเงาต่อสตริง ใช้ดูคร่าวๆ ก่อนทำ PVsyst</p>
+                </div>
+            </div>
+        </div><!-- end tab-sun -->
+
     </main>
 
     <script src="app.js"></script>
+    <script src="roof-layout.js"></script>
+    <script src="sun-3d.js"></script>
 </body>
 
 

@@ -5,6 +5,7 @@
         var plantReportData = null;
         var importedNetLoadData = null;
         var importedPVSystData = null;
+        var importedPVSystReport = null;   // figures read from a PVsyst PDF report
         var activeSolarSource = 'formula'; // 'formula' | 'pvsyst' | 'compare'
         var monthsAreSolar = false; // true when data.months holds PVSyst per-month curves instead of real per-month load averages
         var compareTraceIndex = -1;
@@ -39,6 +40,7 @@
         const PSH = 4;                      // Peak Sun Hours (Thailand average)
         const SOLAR_SUNRISE = 6;
         const SOLAR_SUNSET = 18;
+        const SOLAR_PEAK_RATIO = 0.85;
         const PSH_DEFAULT_NOTE = 'net full-power hours/day; set per site';
         const PEAK_SHAVE_SEARCH_MAX = 2500;
         const PEAK_SHAVE_STEP = 5;
@@ -321,9 +323,11 @@
 
         // ===================== Solar model (ideal day) =====================
         // No irradiance data for the actual site, so the day is modelled from two
-        // numbers the user sets, with nothing weather-derived baked in:
-        //   Peak Ratio  - midday power as a share of kWp (system efficiency at full sun)
-        //   PSH         - net full-power hours per day, which fixes the daily energy
+        // numbers, with nothing weather-derived baked in:
+        //   Peak Ratio  - midday power as a share of kWp (system efficiency at full sun).
+        //                 Fixed: as an input it was taken for PVsyst's Performance Ratio.
+        //   PSH         - net full-power hours per day, set by the user, which fixes the
+        //                 daily energy
         //
         // The shape is sin^n across the daylight window, with n solved so that
         //   peak = peakRatio x kWp      what the inverter sees at noon, so clipping shows
@@ -336,13 +340,10 @@
         // unused: it describes one location and would be wrong for a site elsewhere.
 
         function getSolarPeakRatio() {
-            const el = document.getElementById('solarPeakRatioInput');
-            const v = parseFloat(el && el.value);
-            const pct = isFinite(v) ? v / 100 : 0.85;
             // Below PSH/window a peak that low cannot carry the day's energy; above ~95%
             // of kWp is not reachable once temperature and wiring losses are counted.
             const floor = (getSolarPSH() / (SOLAR_SUNSET - SOLAR_SUNRISE)) * 1.05;
-            return Math.min(0.95, Math.max(floor, pct));
+            return Math.min(0.95, Math.max(floor, SOLAR_PEAK_RATIO));
         }
 
         function getSolarPSH() {
@@ -433,6 +434,7 @@
             const bess_charge_curve = new Array(n).fill(0);
             const bess_discharge_curve = new Array(n).fill(0);
             const soc_percent_curve = new Array(n).fill(0);
+            const direct_curve = new Array(n).fill(0);
             let self_consumed = 0;
             let direct_consumed = 0;
             let grid_charge_kwh = 0;
@@ -456,7 +458,7 @@
                 self_consumed = 0; direct_consumed = 0; grid_charge_kwh = 0; curtailed = 0;
                 for (let k = 0; k < n; k++) {
                     solar_actual[k] = 0; net_curve[k] = 0; bess_charge_curve[k] = 0;
-                    bess_discharge_curve[k] = 0; soc_percent_curve[k] = 0;
+                    bess_discharge_curve[k] = 0; soc_percent_curve[k] = 0; direct_curve[k] = 0;
                 }
                 for (let i = 0; i < n; i++) {
                     // With no load, each day is simulated independently starting from empty (see
@@ -523,6 +525,7 @@
                     }
 
                     solar_actual[i] = direct_solar_used + bess_solar_charge_power;
+                    direct_curve[i] = direct_solar_used;
                     bess_charge_curve[i] = charge_power;
                     bess_discharge_curve[i] = discharge_power;
                     soc_percent_curve[i] = batCap > 0 ? (soc / batCap) * 100 : 0;
@@ -532,7 +535,141 @@
                     curtailed += Math.max(0, s_dc - (direct_solar_used + bess_solar_charge_power)) * interval_hours;
                 }
             } // end warm-up / steady-state pass loop
-            return { solar_actual, net_curve, bess_charge_curve, bess_discharge_curve, soc_percent_curve, self_consumed, direct_consumed, grid_charge_kwh, curtailed };
+            return { solar_actual, net_curve, bess_charge_curve, bess_discharge_curve, soc_percent_curve, direct_curve, self_consumed, direct_consumed, grid_charge_kwh, curtailed };
+        }
+
+        // The charts show one average day, and averaging cancels the days with surplus against
+        // the days without, so the average day understates curtailment and overstates savings.
+        // This runs the year instead: every meter reading against the solar of that same date
+        // and hour, for Solar only and for Solar + BESS. PVsyst covers a typical weather year,
+        // so the year's totals mean something and a single date does not.
+        // The peak target comes from the average day. TOU: on-peak is Mon-Fri 09:00-22:00 and
+        // demand is billed on the highest on-peak reading of each month. Public holidays are not
+        // in the data and count as on-peak, which puts them at the dearer rate.
+        function simulateYear(solarAt, peakTarget, batCap, batPower, invLimit, is_tou, allowGridCharge, dod, rate, rateOffPeak, demandRate) {
+            if (!rawDataPoints || rawDataPoints.length < 2) return null;
+            const gaps = [];
+            for (let i = 1; i < rawDataPoints.length; i++) {
+                const gap = (rawDataPoints[i].datetime - rawDataPoints[i - 1].datetime) / 3600000;
+                if (gap > 0) gaps.push(gap);
+            }
+            if (!gaps.length) return null;
+            const step = gaps.sort((a, b) => a - b)[Math.floor(gaps.length / 2)];
+            // PVsyst stamps the start of its hour. A PEA meter stamps the end of its interval:
+            // the year opens at 00:15, and the 09:00 reading covers 08:45-09:00, which is the
+            // 08:00 PVsyst hour and, at midnight, the day before. Such a file is taken from
+            // the middle of each interval so it lands on the right hour and date.
+            const first = rawDataPoints[0].datetime;
+            const endStamped = first.getHours() * 60 + first.getMinutes() === Math.round(step * 60);
+            const stampShift = endStamped ? (step / 2) * 3600000 : 0;
+
+            const dates = [], solar = [], load = [], clock = [];
+            rawDataPoints.forEach(p => {
+                const d = new Date(p.datetime.getTime() - stampShift);
+                const dc = solarAt(d);
+                if (dc == null) return;
+                dates.push(d);
+                solar.push(dc);
+                load.push(Math.max(0, p.kw));
+                clock.push(d.getHours() + d.getMinutes() / 60);
+            });
+            const capped = solar.map(v => invLimit > 0 ? Math.min(v, invLimit) : v);
+            const genKwh = capped.reduce((sum, v) => sum + v * step, 0);
+            if (genKwh <= 0) return null;
+
+            const isWeekend = dates.map(d => d.getDay() === 0 || d.getDay() === 6);
+            const onPeak = dates.map((d, i) => !isWeekend[i] && d.getHours() >= 9 && d.getHours() < 22);
+            const days = new Set(dates.map(d => d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate())).size;
+            const perYear = 365 / days;
+
+            const value = result => {
+                let directKwh = 0, directBaht = 0, dischargeKwh = 0, dischargeBaht = 0, peakKw = 0;
+                const months = new Map();
+                dates.forEach((d, i) => {
+                    const price = is_tou && !onPeak[i] ? rateOffPeak : rate;
+                    directKwh += result.direct_curve[i] * step;
+                    directBaht += result.direct_curve[i] * step * price;
+                    dischargeKwh += result.bess_discharge_curve[i] * step;
+                    dischargeBaht += result.bess_discharge_curve[i] * step * price;
+                    if (is_tou && !onPeak[i]) return;
+                    const key = d.getFullYear() * 100 + d.getMonth();
+                    const m = months.get(key) || { before: 0, after: 0 };
+                    m.before = Math.max(m.before, load[i]);
+                    m.after = Math.max(m.after, result.net_curve[i]);
+                    months.set(key, m);
+                    peakKw = Math.max(peakKw, result.net_curve[i]);
+                });
+                let cutKw = 0;
+                months.forEach(m => { cutKw += m.before - m.after; });
+                return {
+                    selfKwh: result.self_consumed * perYear,
+                    selfPct: (result.self_consumed / genKwh) * 100,
+                    curtailedKwh: result.curtailed * perYear,
+                    curtailedPct: (result.curtailed / genKwh) * 100,
+                    directKwh: directKwh * perYear,
+                    directBaht: directBaht * perYear,
+                    dischargeKwh: dischargeKwh * perYear,
+                    gridChargeKwh: result.grid_charge_kwh * perYear,
+                    batteryBaht: (dischargeBaht - result.grid_charge_kwh * rateOffPeak) * perYear,
+                    demandBaht: cutKw * demandRate * perYear,
+                    peakKw,
+                    peakCutKw: months.size ? cutKw / months.size : 0
+                };
+            };
+
+            const noBattery = simulateBESS(0, 0, 0, invLimit, false, false, 100, solar, load, clock, step);
+            const solarOnly = value(noBattery);
+            const withBattery = (batCap > 0 && batPower > 0)
+                ? value(simulateBESS(peakTarget, batCap, batPower, invLimit, is_tou, allowGridCharge, dod, solar, load, clock, step))
+                : solarOnly;
+
+            const tally = () => ({ gen: 0, over: 0 });
+            const weekday = tally(), weekend = tally();
+            const months = Array.from({ length: 12 }, tally);
+            const dayOver = new Map();
+            dates.forEach((d, i) => {
+                const over = Math.max(0, capped[i] - noBattery.solar_actual[i]);
+                [isWeekend[i] ? weekend : weekday, months[d.getMonth()]].forEach(t => {
+                    t.gen += capped[i];
+                    t.over += over;
+                });
+                const key = d.getFullYear() * 10000 + (d.getMonth() + 1) * 100 + d.getDate();
+                dayOver.set(key, (dayOver.get(key) || 0) + over);
+            });
+            const pct = t => t.gen > 0 ? (t.over / t.gen) * 100 : null;
+            return {
+                stepMinutes: Math.round(step * 60),
+                days,
+                surplusDays: Array.from(dayOver.values()).filter(v => v > 0).length,
+                genKwh: genKwh * perYear,
+                pct: solarOnly.curtailedPct,
+                weekdayPct: pct(weekday),
+                weekendPct: pct(weekend),
+                monthPcts: months.map(pct),
+                solarOnly,
+                withBattery
+            };
+        }
+
+        function curtailmentNote(real, averageDayPct, averageDayRevenue, averageDaySelfCons, hasBattery, isPVSyst) {
+            const pctText = v => v == null ? '—' : v.toFixed(1) + '%';
+            const names = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
+            const monthly = real.monthPcts.map((v, i) => v == null ? null : `${names[i]} ${pctText(v)}`)
+                .filter(Boolean).join(' · ');
+            const annualSaving = real.solarOnly.directBaht + real.solarOnly.demandBaht;
+            const saving = Math.round(annualSaving).toLocaleString('en-US');
+            const averageDay = Math.round(averageDayRevenue).toLocaleString('en-US');
+            const gap = averageDayRevenue > 0 ? ((annualSaving - averageDayRevenue) / averageDayRevenue) * 100 : 0;
+            return `<br><br>📌 <b>หมายเหตุ Curtailment (Solar อย่างเดียว ไม่รวมแบตเตอรี่)</b>` +
+                ` — Load จริงทุก ${real.stepMinutes} นาที ${real.days} วัน คู่กับ ${isPVSyst ? 'PVsyst รายชั่วโมง' : 'สูตรอุดมคติ (ไม่มีผลอากาศรายวัน)'}<br>` +
+                `ทั้งปี <b>${pctText(real.pct)}</b> (คิดจากวันเฉลี่ย ${pctText(averageDayPct)}) · ` +
+                `ใช้เอง <b>${pctText(real.solarOnly.selfPct)}</b> (วันเฉลี่ย ${pctText(averageDaySelfCons)}) · ` +
+                `จันทร์–ศุกร์ <b>${pctText(real.weekdayPct)}</b> · เสาร์–อาทิตย์ <b>${pctText(real.weekendPct)}</b> · ` +
+                `มีส่วนเกิน ${real.surplusDays}/${real.days} วัน` +
+                (hasBattery ? ` · เมื่อรวมแบตเตอรี่ Curtailment <b>${pctText(real.withBattery.curtailedPct)}</b>` : '') + `<br>` +
+                `รายเดือน: ${monthly}<br>` +
+                `ผลต่อเงิน: Solar อย่างเดียวประหยัด ${saving} บาท/ปี (ตัวเลขนี้ใช้ในหน้า Finance) ` +
+                `<b>${gap >= 0 ? '+' : ''}${gap.toFixed(1)}%</b> เทียบกับ ${averageDay} บาท/ปี หากคิดจากวันเฉลี่ย`;
         }
 
         function updateDashboard() {
@@ -644,21 +781,50 @@
 
             const prod_year = isUsingPVSyst ? (importedPVSystData.annualTotalMWh * 1000) : solarAnnualAcKwh(kwp, invLimit);
 
+            // Year-long figures for the same solar the charts are showing. A state saved before
+            // hourly data was kept has none, and the charts then stay on the average day.
+            const solarFromPVSyst = (isUsingPVSyst || isComparing) && importedPVSystData;
+            let solarAt = null;
+            if (solarFromPVSyst && importedPVSystData.hourlyData) {
+                const byHour = new Map(importedPVSystData.hourlyData.map(h =>
+                    [h.month * 10000 + h.day * 100 + h.hour, h.eGridKw]));
+                solarAt = d => {
+                    const v = byHour.get((d.getMonth() + 1) * 10000 + d.getDate() * 100 + d.getHours());
+                    return v === undefined ? null : v;
+                };
+            } else if (!solarFromPVSyst && kwp > 0) {
+                const quarterHours = Array.from({ length: 96 }, (_, i) => i / 4);
+                const dayCurve = buildSolarDcCurve(kwp, quarterHours);
+                solarAt = d => dayCurve[d.getHours() * 4 + Math.floor(d.getMinutes() / 15)];
+            }
+            const yearSim = solarAt
+                ? simulateYear(solarAt, peakTarget, batCap, batPower, invLimit, is_tou, allowGridCharge, dod, rate, rate_off_peak, demandChargeRate)
+                : null;
+            const yearSolar = yearSim && yearSim.solarOnly;
+            const yearBat = yearSim && yearSim.withBattery;
+
             // --- Financials: Solar Only ---
-            const useful_year_no_bat = self_consumed_no_bat * 365;
-            const rev_no_bat_year = useful_year_no_bat * rate;
+            // From the year when there is one; the average day is what is left without load data.
             const peak_original = arrayMax(load_curve);
-            const peak_no_bat = arrayMax(net_curve_no_bat);
-            const peak_reduction_no_bat = Math.max(0, peak_original - peak_no_bat);
-            const demand_savings_no_bat_year = peak_reduction_no_bat * demandChargeRate * 12;
+            const average_day_peak_no_bat = arrayMax(net_curve_no_bat);
+            const average_day_rev_year = self_consumed_no_bat * 365 * rate +
+                Math.max(0, peak_original - average_day_peak_no_bat) * demandChargeRate * 12;
+            const useful_year_no_bat = yearSolar ? yearSolar.selfKwh : self_consumed_no_bat * 365;
+            const rev_no_bat_year = yearSolar ? yearSolar.directBaht : useful_year_no_bat * rate;
+            const peak_no_bat = yearSolar ? yearSolar.peakKw : average_day_peak_no_bat;
+            const demand_savings_no_bat_year = yearSolar
+                ? yearSolar.demandBaht
+                : Math.max(0, peak_original - peak_no_bat) * demandChargeRate * 12;
             const total_rev_no_bat_year = rev_no_bat_year + demand_savings_no_bat_year;
             const cost_no_bat = kwp * 1000 * costWp;
             const payback_no_bat_float = total_rev_no_bat_year > 0 ? cost_no_bat / total_rev_no_bat_year : 0;
-            const self_cons_rate_no_bat = total_solar_kwh_day > 0 ? (self_consumed_no_bat / total_solar_kwh_day) * 100 : 0;
+            const average_day_self_cons = total_solar_kwh_day > 0 ? (self_consumed_no_bat / total_solar_kwh_day) * 100 : 0;
+            const self_cons_rate_no_bat = yearSolar ? yearSolar.selfPct : average_day_self_cons;
 
             // --- Financials: Solar + BESS ---
-            const useful_year_bat = self_consumed_bat * 365;
-            const solar_savings_bat_year = direct_consumed_day * 365 * rate;
+            const useful_year_bat = yearBat ? yearBat.selfKwh : self_consumed_bat * 365;
+            const direct_year_bat = yearBat ? yearBat.directKwh : direct_consumed_day * 365;
+            const solar_savings_bat_year = yearBat ? yearBat.directBaht : direct_year_bat * rate;
             const bess_discharge_kwh_day = bess_discharge_curve.reduce((sum, v) => sum + v * interval_hours, 0) / daysInProfile;
             // Discharge time-of-day window. Use the clock hour (works for daily AND weekly, where the
             // slot labels are "Mon 09:30" etc.) so we show a HH:MM–HH:MM range, not "Mon–Fri".
@@ -677,14 +843,19 @@
             let socTrough = socMax;
             for (let i = iSocMax; i < soc_percent_curve.length; i++) socTrough = Math.min(socTrough, soc_percent_curve[i]);
             const dod_pct = Math.max(0, socMax - socTrough);
-            const bess_savings_year = (bess_discharge_kwh_day * rate - grid_charge_kwh_day * rate_off_peak) * 365;
-            const peak_bat = arrayMax(net_curve_bat);
-            const peak_reduction_bat = Math.max(0, peak_original - peak_bat);
-            const demand_savings_bat_year = peak_reduction_bat * demandChargeRate * 12;
+            const discharge_year_bat = yearBat ? yearBat.dischargeKwh : bess_discharge_kwh_day * 365;
+            const bess_savings_year = yearBat
+                ? yearBat.batteryBaht
+                : (bess_discharge_kwh_day * rate - grid_charge_kwh_day * rate_off_peak) * 365;
+            const peak_bat = yearBat ? yearBat.peakKw : arrayMax(net_curve_bat);
+            const peak_reduction_bat = yearBat ? yearBat.peakCutKw : Math.max(0, peak_original - peak_bat);
+            const demand_savings_bat_year = yearBat ? yearBat.demandBaht : peak_reduction_bat * demandChargeRate * 12;
             const total_rev_bat_year = solar_savings_bat_year + bess_savings_year + demand_savings_bat_year;
             const cost_bat = cost_no_bat + (batCap * batCost);
             const payback_bat_float = total_rev_bat_year > 0 ? cost_bat / total_rev_bat_year : 0;
-            const self_cons_rate_bat = total_solar_kwh_day > 0 ? (self_consumed_bat / total_solar_kwh_day) * 100 : 0;
+            const self_cons_rate_bat = yearBat
+                ? yearBat.selfPct
+                : (total_solar_kwh_day > 0 ? (self_consumed_bat / total_solar_kwh_day) * 100 : 0);
 
             // Base metrics UI updates
             const display_rev_year = batCap > 0 ? total_rev_bat_year : total_rev_no_bat_year;
@@ -695,6 +866,12 @@
             let p_months = Math.round((display_payback_float - p_years) * 12);
             let payback_str = display_payback_float > 0 ? `${p_years} Years ${p_months} Months` : "No Payback Point";
 
+            const financeBasis = document.getElementById('financeBasis');
+            if (financeBasis) {
+                financeBasis.innerText = yearSim
+                    ? `คำนวณจาก Load จริงทุก ${yearSim.stepMinutes} นาที ${yearSim.days} วัน คู่กับ${solarFromPVSyst ? ' PVsyst รายชั่วโมง' : 'สูตรอุดมคติ'} · แยกอัตรา On/Off-Peak · Demand คิดรายเดือน`
+                    : 'คำนวณจากวันเฉลี่ย เพราะไม่มี Load หรือข้อมูล Solar รายชั่วโมง';
+            }
             document.getElementById('prodYear').innerText = Math.round(prod_year).toLocaleString('en-US') + ' kWh';
             document.getElementById('saveMonth').innerText = formatter.format(display_rev_year / 12.0);
             document.getElementById('saveYear').innerText = formatter.format(display_rev_year);
@@ -711,9 +888,11 @@
             document.getElementById('compSelfBat').innerText = Math.round(useful_year_bat / 12).toLocaleString('en-US');
             document.getElementById('compSelfDiff').innerText = '+' + Math.round((useful_year_bat - useful_year_no_bat) / 12).toLocaleString('en-US');
 
-            document.getElementById('compWasteNoBat').innerText = Math.round(curtailed_no_bat * 365 / 12).toLocaleString('en-US');
-            document.getElementById('compWasteBat').innerText = Math.round(curtailed_bat * 365 / 12).toLocaleString('en-US');
-            document.getElementById('compWasteDiff').innerText = Math.round((curtailed_bat - curtailed_no_bat) * 365 / 12).toLocaleString('en-US');
+            const waste_year_no_bat = yearSolar ? yearSolar.curtailedKwh : curtailed_no_bat * 365;
+            const waste_year_bat = yearBat ? yearBat.curtailedKwh : curtailed_bat * 365;
+            document.getElementById('compWasteNoBat').innerText = Math.round(waste_year_no_bat / 12).toLocaleString('en-US');
+            document.getElementById('compWasteBat').innerText = Math.round(waste_year_bat / 12).toLocaleString('en-US');
+            document.getElementById('compWasteDiff').innerText = Math.round((waste_year_bat - waste_year_no_bat) / 12).toLocaleString('en-US');
 
             document.getElementById('compPeakNoBat').innerText = peak_no_bat.toFixed(1) + ' kW';
             document.getElementById('compPeakBat').innerText = peak_bat.toFixed(1) + ' kW';
@@ -733,12 +912,12 @@
             const elSolarDirect = document.getElementById('monthlySolarDirect');
             if (elSolarDirect) elSolarDirect.innerText = formatter.format(solar_savings_bat_year / 12) + ' / เดือน';
             const elSolarDirectUnit = document.getElementById('monthlySolarDirectUnit');
-            if (elSolarDirectUnit) elSolarDirectUnit.innerText = `${Math.round(direct_consumed_day * 365 / 12).toLocaleString('en-US')} kWh/เดือน (@ ${rate.toFixed(4)} ฿/kWh)`;
+            if (elSolarDirectUnit) elSolarDirectUnit.innerText = `${Math.round(direct_year_bat / 12).toLocaleString('en-US')} kWh/เดือน (เฉลี่ย ${(direct_year_bat > 0 ? solar_savings_bat_year / direct_year_bat : rate).toFixed(4)} ฿/kWh)`;
 
             const elBessArbitrage = document.getElementById('monthlyBessArbitrage');
             if (elBessArbitrage) elBessArbitrage.innerText = formatter.format(bess_savings_year / 12) + ' / เดือน';
             const elBessUnit = document.getElementById('monthlyBessUnit');
-            if (elBessUnit) elBessUnit.innerText = batCap > 0 ? `ปล่อยไฟ ${Math.round(bess_discharge_kwh_day * 365 / 12).toLocaleString('en-US')} kWh/ด. (Arbitrage)` : 'ไม่ได้ติดตั้ง BESS';
+            if (elBessUnit) elBessUnit.innerText = batCap > 0 ? `ปล่อยไฟ ${Math.round(discharge_year_bat / 12).toLocaleString('en-US')} kWh/ด. (Arbitrage)` : 'ไม่ได้ติดตั้ง BESS';
 
             const elDemandSaving = document.getElementById('monthlyDemandSaving');
             if (elDemandSaving) elDemandSaving.innerText = formatter.format(demand_savings_bat_year / 12) + ' / เดือน';
@@ -757,19 +936,37 @@
             const peakTimeNoBat = times[peakIdxNoBat];
             let curtailed_no_bat_pct = total_solar_kwh_day > 0 ? (curtailed_no_bat / total_solar_kwh_day) * 100 : 0;
 
+            // The curves are the average day, but the figures printed on them are the year's,
+            // per day, so every chart and Finance state the same result.
+            const shareOfYear = kwh => yearSim ? (kwh / yearSim.genKwh) * 100 : 0;
+            const label_waste = yearSolar ? yearSolar.curtailedKwh / 365 : curtailed_no_bat;
+            const label_waste_pct = yearSolar ? yearSolar.curtailedPct : curtailed_no_bat_pct;
+            const label_waste_bat = yearBat ? yearBat.curtailedKwh / 365 : curtailed_bat;
+            const label_waste_bat_pct = yearBat ? yearBat.curtailedPct : curtailed_bat_pct;
+            const label_direct = yearBat ? yearBat.directKwh / 365 : direct_consumed_day;
+            const label_direct_pct = yearBat ? shareOfYear(yearBat.directKwh) : direct_solar_pct;
+            const label_solar_charge = yearBat ? (yearBat.selfKwh - yearBat.directKwh) / 365 : solar_charge_kwh_day;
+            const label_solar_charge_pct = yearBat ? shareOfYear(yearBat.selfKwh - yearBat.directKwh) : solar_charge_pct;
+            const label_grid_charge = yearBat ? yearBat.gridChargeKwh / 365 : grid_charge_kwh_day;
+            const label_discharge = yearBat ? yearBat.dischargeKwh / 365 : bess_discharge_kwh_day;
+
             // Chart 4 Annotations
             const maxBessCharge = arrayMax(bess_charge_curve);
             const peakIdxBess = bess_charge_curve.indexOf(maxBessCharge);
             const peakTimeBess = times[peakIdxBess];
 
-            const showDesignedSolar = isUsingPVSyst || (kwp > 0);
+            const showDesignedSolar = !!isUsingPVSyst || kwp > 0;
+
+            // A CSV has no system size, so its kWp is the estimate and the labels say so.
+            const kwpEstimated = !!importedPVSystData && !importedPVSystReport && activeSolarSource !== 'formula';
+            const kwpLabel = `${kwpEstimated ? '≈ ' : ''}${kwp.toLocaleString('en-US')} kWp`;
 
             // Chart 1 restyle based on activeSolarSource: 'formula' | 'pvsyst' | 'compare'
             if (activeSolarSource === 'compare' && importedPVSystData && pvsyst_curve) {
                 // Primary trace: PVSyst simulation
                 Plotly.restyle('chart1', {
                     'y': [pvsyst_curve],
-                    'name': [`<b>☀️ PVSyst E_Grid (${importedPVSystData.peakPowerKw} kW peak)</b>`],
+                    'name': [`<b>☀️ PVSyst E_Grid (${kwpLabel})</b>`],
                     'line': [{ shape: 'spline', color: '#f59e0b', width: 3, dash: 'solid' }],
                     'fill': ['tozeroy'],
                     'fillcolor': ['rgba(245, 158, 11, 0.20)'],
@@ -789,7 +986,7 @@
             } else if (activeSolarSource === 'pvsyst' && importedPVSystData && pvsyst_curve) {
                 Plotly.restyle('chart1', {
                     'y': [solar_curve],
-                    'name': [`<b>☀️ Solar Gen (PVSyst E_Grid - Peak ${importedPVSystData.peakPowerKw} kW)</b>`],
+                    'name': [`<b>☀️ Solar Gen (PVSyst E_Grid - ${kwpLabel})</b>`],
                     'line': [{ shape: 'spline', color: '#f59e0b', width: 3, dash: 'solid' }],
                     'fill': ['tozeroy'],
                     'fillcolor': ['rgba(245, 158, 11, 0.25)'],
@@ -822,16 +1019,17 @@
             if (c1cap) {
                 let sourceDesc = '';
                 if (activeSolarSource === 'pvsyst' && importedPVSystData) {
-                    sourceDesc = `<b style="color:#d97706;">☀️ แหล่งข้อมูล Solar: ข้อมูลจำลองจริง PVSyst (E_Grid)</b> · กำลังผลิตสูงสุด ${importedPVSystData.peakPowerKw.toLocaleString()} kW · ผลิตรวม ${importedPVSystData.annualTotalMWh.toLocaleString()} MWh/ปี (เฉลี่ย ${importedPVSystData.avgDailyKwh.toLocaleString()} kWh/วัน)`;
+                    sourceDesc = `<b style="color:#d97706;">☀️ แหล่งข้อมูล Solar: ข้อมูลจำลองจริง PVSyst (E_Grid)</b> · ขนาดติดตั้ง ${kwpLabel} · ผลิตรวม ${importedPVSystData.annualTotalMWh.toLocaleString()} MWh/ปี (เฉลี่ย ${importedPVSystData.avgDailyKwh.toLocaleString()} kWh/วัน)`;
                 } else if (activeSolarSource === 'compare' && importedPVSystData) {
-                    sourceDesc = `<b style="color:#7c3aed;">🔀 โหมดเปรียบเทียบ:</b> เส้นทึบสีส้ม = <b style="color:#d97706;">PVSyst Simulation E_Grid</b> (${importedPVSystData.peakPowerKw.toLocaleString()} kW peak) เทียบกับ เส้นประสีม่วง = <b style="color:#7c3aed;">สูตรอุดมคติ</b> (${kwp} kWp)`;
+                    sourceDesc = `<b style="color:#7c3aed;">🔀 โหมดเปรียบเทียบ:</b> เส้นทึบสีส้ม = <b style="color:#d97706;">PVSyst Simulation E_Grid</b> (${kwpLabel}) เทียบกับ เส้นประสีม่วง = <b style="color:#7c3aed;">สูตรอุดมคติ</b> (${kwp} kWp)`;
                 } else {
-                    sourceDesc = `<b style="color:#0284c7;">⚙️ แหล่งข้อมูล Solar: สูตรอุดมคติ</b> · ${kwp} kWp · ยอดพีค ${(kwp * getSolarPeakRatio()).toFixed(0)} kW (PR ${(getSolarPeakRatio() * 100).toFixed(0)}%) · PSH ${getSolarPSH()} ชม./วัน → ${solarDailyKwh(kwp).toFixed(0)} kWh/วัน`;
+                    sourceDesc = `<b style="color:#0284c7;">⚙️ แหล่งข้อมูล Solar: สูตรอุดมคติ</b> · ${kwp} kWp · ยอดพีค ${(kwp * getSolarPeakRatio()).toFixed(0)} kW · PSH ${getSolarPSH()} ชม./วัน → ${solarDailyKwh(kwp).toFixed(0)} kWh/วัน`;
                 }
                 const loadDesc = fusionLoadIsGrid
                     ? 'เส้นสีดำคือ <b>Grid Power (โหลดสุทธิ)</b> ที่โรงงานดึงจากระบบจำหน่ายไฟฟ้า'
                     : 'เส้นสีดำแสดง <b>กำลังไฟฟ้าที่โรงงานใช้งาน (Load)</b> แต่ละชั่วโมง';
-                c1cap.innerHTML = `💡 ${sourceDesc}<br>${loadDesc} และพื้นที่ใต้กราฟสีแสดงศักยภาพการผลิตไฟฟ้าของโซลาร์เซลล์ หากพื้นที่สีสูงกว่าเส้นสีดำหมายถึงมีพลังงานเหลือ (Surplus)`;
+                c1cap.innerHTML = `💡 ${sourceDesc}<br>${loadDesc} และพื้นที่ใต้กราฟสีแสดงศักยภาพการผลิตไฟฟ้าของโซลาร์เซลล์ หากพื้นที่สีสูงกว่าเส้นสีดำหมายถึงมีพลังงานเหลือ (Surplus)` +
+                    (yearSim ? curtailmentNote(yearSim, curtailed_no_bat_pct, average_day_rev_year, average_day_self_cons, batCap > 0 && batPower > 0, !!solarFromPVSyst) : '');
             }
 
             // Chart 1 data labels: peak load & peak solar, each tied to its own trace
@@ -848,7 +1046,29 @@
                     chart1Anns.push({ ann: peakAnn(times, solar_curve, 'Peak Solar', '#0288d1', -35), traceIdx: solarTraceIndex });
                 }
             }
+            // Pointed at the widest part of the solar curve above the load. The year can have
+            // surplus days while the average day has none, and then there is nothing to point
+            // at, so the box sits in the corner. With no load on file all of it would read as
+            // surplus, so nothing is shown.
+            if (showDesignedSolar && rawDataPoints.length > 0 && (maxCurtailmentNoBat > 0 || (yearSim && yearSim.pct > 0))) {
+                const curtailText = yearSim
+                    ? `⚡ Annual Curtailment: <b>${yearSim.pct.toFixed(1)}%</b><br>Mon–Fri ${yearSim.weekdayPct == null ? '—' : yearSim.weekdayPct.toFixed(1) + '%'} · Sat–Sun ${yearSim.weekendPct == null ? '—' : yearSim.weekendPct.toFixed(1) + '%'}`
+                    : `⚡ Avg Curtailment: <b>${curtailed_no_bat_pct.toFixed(1)}%</b><br>${fmtKwh(curtailed_no_bat)} kWh/Day`;
+                const curtailPlace = maxCurtailmentNoBat > 0
+                    ? { x: peakTimeNoBat, y: load_curve[peakIdxNoBat] + maxCurtailmentNoBat / 2, xref: 'x', yref: 'y', showarrow: true, arrowhead: 2, arrowcolor: '#e53935', ax: -80, ay: -80 }
+                    : { x: 0.02, y: 0.95, xref: 'paper', yref: 'paper', xanchor: 'left', showarrow: false };
+                chart1Anns.push({
+                    ann: {
+                        ...curtailPlace,
+                        text: curtailText,
+                        bgcolor: 'rgba(255,235,235,0.9)', bordercolor: '#e53935', borderwidth: 1,
+                        font: { size: 12, color: '#c62828' }
+                    },
+                    traceIdx: solarTraceIndex
+                });
+            }
             setPeakAnnotations('chart1', chart1Anns);
+            Plotly.relayout('chart1', { title: chart1Title(showDesignedSolar ? kwp : 0, kwpEstimated) });
 
             // Update Chart 3 (Solar Only)
             Plotly.restyle('chart3', { 'y': [load_curve] }, [0]);
@@ -893,13 +1113,13 @@
                 annotations: [
                     ...(maxCharge > 0.1 ? [{
                         x: times[iCharge], y: maxCharge, xref: 'x', yref: 'y',
-                        text: `🟢 <b>BESS Charge</b> Peak ${maxCharge.toFixed(0)} kW<br>☀️ Solar ${solar_charge_kwh_day.toFixed(0)}${grid_charge_kwh_day > 0.1 ? ` + 🔌 Grid ${grid_charge_kwh_day.toFixed(0)}` : ''} = Total <b>${total_charge_kwh_day.toFixed(0)} kWh/Day</b>`,
+                        text: `🟢 <b>BESS Charge</b> Peak ${maxCharge.toFixed(0)} kW<br>☀️ Solar ${label_solar_charge.toFixed(0)}${label_grid_charge > 0.1 ? ` + 🔌 Grid ${label_grid_charge.toFixed(0)}` : ''} = Total <b>${(label_solar_charge + label_grid_charge).toFixed(0)} kWh/Day</b>`,
                         showarrow: true, arrowhead: 2, arrowcolor: '#4caf50', ax: 0, ay: -40,
                         bgcolor: 'rgba(235,255,235,0.95)', bordercolor: '#4caf50', borderwidth: 1, font: { size: 11, color: '#2e7d32' }
                     }] : []),
                     ...(maxDischarge > 0.1 ? [{
                         x: times[iDisch], y: -maxDischarge, xref: 'x', yref: 'y',
-                        text: `🔴 <b>BESS Discharge</b> ⏱ ${dischWindow}<br>Peak ${maxDischarge.toFixed(0)} kW · Total <b>${bess_discharge_kwh_day.toFixed(0)} kWh/Day</b> · DOD <b>${dod_pct.toFixed(0)}%</b>/${dod}%`,
+                        text: `🔴 <b>BESS Discharge</b> ⏱ ${dischWindow}<br>Peak ${maxDischarge.toFixed(0)} kW · Total <b>${label_discharge.toFixed(0)} kWh/Day</b> · DOD <b>${dod_pct.toFixed(0)}%</b>/${dod}%`,
                         showarrow: true, arrowhead: 2, arrowcolor: '#e91e63', ax: 0, ay: 55,
                         bgcolor: 'rgba(255,235,240,0.95)', bordercolor: '#e91e63', borderwidth: 1, font: { size: 11, color: '#c2185b' }
                     }] : [])
@@ -916,8 +1136,8 @@
                     ...(curtailed_no_bat > 0 ? [{
                         x: peakTimeNoBat, y: solar_curve[peakIdxNoBat],
                         xref: 'x', yref: 'y',
-                        text: `⚡ Wasted Solar (Curtailment)<br><b>${curtailed_no_bat.toFixed(1)} kWh/Day</b><br><b>${curtailed_no_bat_pct.toFixed(1)}% of generated</b>`,
-                        showarrow: true, arrowhead: 2, arrowcolor: '#e53935', ax: 60, ay: -60,
+                        text: `⚡ Wasted Solar (${yearSolar ? 'Annual' : 'Average Day'})<br><b>${label_waste.toFixed(1)} kWh/Day</b><br><b>${label_waste_pct.toFixed(1)}% of generated</b>`,
+                        showarrow: true, arrowhead: 2, arrowcolor: '#e53935', ax: -90, ay: -70,
                         bgcolor: 'rgba(255,235,235,0.9)', bordercolor: '#e53935', borderwidth: 1, font: { size: 13, color: '#c62828' }
                     }] : []),
                     peakAnn(times, net_curve_no_bat, 'Grid Peak', '#ff6d00', 35)
@@ -949,7 +1169,7 @@
                     ...((batCap > 0 && solar_charge_kwh_day > 0.1) ? [{
                         x: peakTimeBess, y: solar_actual_bat[peakIdxBess] * 0.6,
                         xref: 'x', yref: 'y',
-                        text: `🟢 <b>BESS Charge from Solar</b><br>⚡ Total <b>${solar_charge_kwh_day.toFixed(0)} kWh/Day</b><br><b>${solar_charge_pct.toFixed(1)}%</b> of generated solar`,
+                        text: `🟢 <b>BESS Charge from Solar</b><br>⚡ Total <b>${label_solar_charge.toFixed(0)} kWh/Day</b><br><b>${label_solar_charge_pct.toFixed(1)}%</b> of generated solar`,
                         showarrow: true, arrowhead: 2, arrowcolor: '#4caf50', ax: -55, ay: -30,
                         bgcolor: 'rgba(235,255,235,0.92)', bordercolor: '#4caf50', borderwidth: 1, font: { size: 11, color: '#2e7d32' }
                     }] : []),
@@ -957,24 +1177,27 @@
                     ...((batCap > 0 && grid_charge_kwh_day > 0.1 && gridChargeIdx >= 0) ? [{
                         x: times[gridChargeIdx], y: Math.max(load_curve[gridChargeIdx], gridChargeMax),
                         xref: 'x', yref: 'y',
-                        text: `🔌 <b>Grid Charge (Off-Peak)</b><br>⚡ Total <b>${grid_charge_kwh_day.toFixed(0)} kWh/Day</b><br>@ ${rate_off_peak.toFixed(2)} ฿/kWh`,
+                        text: `🔌 <b>Grid Charge (Off-Peak)</b><br>⚡ Total <b>${label_grid_charge.toFixed(0)} kWh/Day</b><br>@ ${rate_off_peak.toFixed(2)} ฿/kWh`,
                         showarrow: true, arrowhead: 2, arrowcolor: '#8e24aa', ax: 0, ay: -50,
                         bgcolor: 'rgba(243,229,245,0.95)', bordercolor: '#8e24aa', borderwidth: 1, font: { size: 11, color: '#6a1b9a' }
                     }] : []),
                     // ⚡ curtailment — wasted solar when battery is full & solar > load
-                    ...(maxCurtailBat > 0.1 ? [{
-                        x: times[iCurtailBat], y: solar_actual_bat[iCurtailBat],
-                        xref: 'x', yref: 'y',
-                        text: `⚡ <b>Wasted Solar</b> (Full Battery)<br>Total <b>${curtailed_bat.toFixed(0)} kWh/Day</b><br><b>${curtailed_bat_pct.toFixed(1)}%</b> of generated solar`,
-                        showarrow: true, arrowhead: 2, arrowcolor: '#e53935', ax: 0, ay: -45,
+                    // On the average day the battery can take all the surplus while the year still
+                    // spills, and then there is no point on the curve, so the box sits in the corner.
+                    ...(label_waste_bat > 0.1 ? [{
+                        ...(maxCurtailBat > 0.1
+                            ? { x: times[iCurtailBat], y: solar_actual_bat[iCurtailBat], xref: 'x', yref: 'y' }
+                            : { x: 0.02, y: 0.95, xref: 'paper', yref: 'paper', xanchor: 'left' }),
+                        text: `⚡ <b>Wasted Solar</b> (Full Battery · ${yearBat ? 'Annual' : 'Average Day'})<br>Total <b>${label_waste_bat.toFixed(0)} kWh/Day</b><br><b>${label_waste_bat_pct.toFixed(1)}%</b> of generated solar`,
+                        showarrow: maxCurtailBat > 0.1, arrowhead: 2, arrowcolor: '#e53935', ax: 0, ay: -45,
                         bgcolor: 'rgba(255,235,235,0.95)', bordercolor: '#e53935', borderwidth: 1, font: { size: 11, color: '#c62828' }
                     }] : []),
                     // ☀️ zone: solar directly serving load (midday) — sit low inside the blue solar area
-                    ...(showDesignedSolar ? [regionLabel(iMid, Math.max(20, load_curve[iMid] * 0.4), `☀️ Direct Solar<br><b>${direct_consumed_day.toFixed(0)} kWh/Day</b><br><b>${direct_solar_pct.toFixed(1)}%</b> of generated solar`, '#0277bd', 'rgba(179,229,252,0.9)')] : []),
+                    ...(showDesignedSolar ? [regionLabel(iMid, Math.max(20, load_curve[iMid] * 0.4), `☀️ Direct Solar<br><b>${label_direct.toFixed(0)} kWh/Day</b><br><b>${label_direct_pct.toFixed(1)}%</b> of generated solar`, '#0277bd', 'rgba(179,229,252,0.9)')] : []),
                     // 🔋 zone: battery discharging (evening) — energy delivered, hours, and depth of discharge
                     ...(maxDisch4 > 0.1 ? [{
                         x: times[iDisch4], y: midBand(iDisch4), xref: 'x', yref: 'y',
-                        text: `🔋 <b>BESS Discharge</b><br>⏱ ${dischWindow}<br>⚡ Total <b>${bess_discharge_kwh_day.toFixed(0)} kWh/Day</b><br>🔻 DOD <b>${dod_pct.toFixed(0)}%</b> (Limit ${dod}%)`,
+                        text: `🔋 <b>BESS Discharge</b><br>⏱ ${dischWindow}<br>⚡ Total <b>${label_discharge.toFixed(0)} kWh/Day</b><br>🔻 DOD <b>${dod_pct.toFixed(0)}%</b> (Limit ${dod}%)`,
                         showarrow: true, arrowhead: 2, arrowcolor: '#c2185b', ax: 50, ay: -60,
                         bgcolor: 'rgba(248,187,208,0.95)', bordercolor: '#c2185b', borderwidth: 1, font: { size: 11, color: '#880e4f' }
                     }] : []),
@@ -1013,6 +1236,12 @@
             tbody.innerHTML = '';
 
             const isUsingPVSyst = (activeSolarSource === 'pvsyst' && importedPVSystData);
+            // A CSV has no irradiance, temperature or array energy. Those come from the
+            // report's own table; without one they stay blank, because any figure put there
+            // would be invented. A report that disagrees with the CSV is not used either.
+            const reportTable = (isUsingPVSyst && importedPVSystReport && !pvsystReportMismatch())
+                ? importedPVSystReport.monthly : null;
+            const cell = (v, digits) => v == null ? '—' : v.toFixed(digits);
             // Ideal model: every day is identical, so a month is just its day count.
             const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
             const idealDcDay = solarDailyKwh(kwp);
@@ -1030,12 +1259,14 @@
                 let globIncKWh, tAmbAvg, eArrayMWh, eGridMWh, pr;
                 if (isUsingPVSyst && importedPVSystData.monthlySummary && importedPVSystData.monthlySummary[i]) {
                     const mData = importedPVSystData.monthlySummary[i];
-                    eGridMWh = mData.eGridMWh;
-                    pr = mData.avgPR > 0 ? mData.avgPR : 0.82;
-                    globIncKWh = PSH * 30;
-                    tAmbAvg = 30.0;
-                    eArrayMWh = pr > 0 ? (eGridMWh / pr) : eGridMWh;
-                    if (pr > 0) { prSum += pr; prCount++; }
+                    const row = reportTable ? reportTable.months[i] : null;
+                    eGridMWh = row ? row.eGridKwh / 1000 : mData.eGridMWh;
+                    // A CSV exported with its PR column still has a real monthly PR.
+                    pr = row ? row.pr : (mData.avgPR > 0 ? mData.avgPR : null);
+                    globIncKWh = row ? row.globInc : null;
+                    tAmbAvg = row ? row.tAmb : null;
+                    eArrayMWh = row ? row.eArrayKwh / 1000 : null;
+                    if (pr != null) { prSum += pr; prCount++; }
                 } else {
                     // PSH already nets out the losses, so EArray is the ideal DC energy and
                     // the only thing separating it from E_Grid is inverter clipping. PR is
@@ -1049,39 +1280,47 @@
                     prSum += pr; prCount++;
                 }
 
-                totalGlobInc += globIncKWh;
+                totalGlobInc += globIncKWh || 0;
                 if (tAmbAvg != null) { tAmbSum += tAmbAvg; tAmbCount++; }
-                totalEArrayMWh += eArrayMWh;
+                totalEArrayMWh += eArrayMWh || 0;
                 totalEGridMWh += eGridMWh;
 
                 const tr = document.createElement('tr');
                 tr.innerHTML = `
                     <td>${months[i]}</td>
-                    <td>${globIncKWh.toFixed(1)}</td>
-                    <td>${tAmbAvg == null ? '—' : tAmbAvg.toFixed(2)}</td>
-                    <td>${eArrayMWh.toFixed(2)}</td>
-                    <td>${eGridMWh.toFixed(2)}</td>
-                    <td>${pr.toFixed(3)}</td>
+                    <td>${cell(globIncKWh, 1)}</td>
+                    <td>${cell(tAmbAvg, 2)}</td>
+                    <td>${cell(eArrayMWh, 2)}</td>
+                    <td>${cell(eGridMWh, 2)}</td>
+                    <td>${cell(pr, 3)}</td>
                 `;
                 tbody.appendChild(tr);
             }
 
-            const overallPR = (isUsingPVSyst && prCount > 0 && totalGlobInc > 0 && kwp > 0)
-                ? (totalEGridMWh * 1000) / (totalGlobInc * kwp)
-                : (totalEArrayMWh > 0 ? totalEGridMWh / totalEArrayMWh : 1.0);
-            const finalEGridYear = isUsingPVSyst ? importedPVSystData.annualTotalMWh : totalEGridMWh;
-            const finalEArrayYear = totalEArrayMWh;
-            const yearTAmb = tAmbCount > 0 ? (tAmbSum / tAmbCount) : null;
+            // In PVSyst mode the year comes as the report prints it, not re-derived from months.
+            const reportYear = reportTable ? reportTable.year : null;
+            let yearGlobInc = totalGlobInc;
+            let yearTAmb = tAmbCount > 0 ? (tAmbSum / tAmbCount) : null;
+            let finalEArrayYear = totalEArrayMWh;
+            let finalEGridYear = totalEGridMWh;
+            let overallPR = totalEArrayMWh > 0 ? totalEGridMWh / totalEArrayMWh : 1.0;
+            if (isUsingPVSyst) {
+                yearGlobInc = reportYear ? reportYear.globInc : null;
+                yearTAmb = reportYear ? reportYear.tAmb : null;
+                finalEArrayYear = reportYear ? reportYear.eArrayKwh / 1000 : null;
+                finalEGridYear = reportYear ? reportYear.eGridKwh / 1000 : importedPVSystData.annualTotalMWh;
+                overallPR = reportYear ? reportYear.pr : (prCount > 0 ? prSum / prCount : null);
+            }
 
             const trTotal = document.createElement('tr');
             trTotal.className = 'total-row';
             trTotal.innerHTML = `
                 <td>Year</td>
-                <td>${totalGlobInc.toFixed(1)}</td>
-                <td>${yearTAmb == null ? '—' : yearTAmb.toFixed(2)}</td>
-                <td>${finalEArrayYear.toFixed(2)}</td>
-                <td>${finalEGridYear.toFixed(2)}</td>
-                <td>${overallPR.toFixed(3)}</td>
+                <td>${cell(yearGlobInc, 1)}</td>
+                <td>${cell(yearTAmb, 2)}</td>
+                <td>${cell(finalEArrayYear, 2)}</td>
+                <td>${cell(finalEGridYear, 2)}</td>
+                <td>${cell(overallPR, 3)}</td>
             `;
             tbody.appendChild(trTotal);
         }
@@ -1217,9 +1456,13 @@
         }
         // Lets the user DRAG annotation boxes (and arrow tails) apart when they overlap.
         const PLOT_CONFIG = { edits: { annotationPosition: true, annotationTail: true }, displaylogo: false, responsive: true };
+        function chart1Title(kwp, estimated) {
+            const size = kwp > 0 ? ` — ${estimated ? '≈ ' : ''}${kwp.toLocaleString('en-US')} kWp` : '';
+            return chartTitle(`📈 Daily Load Profile vs. Solar Generation${size}`, 'Comparison of average daily demand and solar power potential');
+        }
         function LAYOUT_1() {
             return {
-                title: chartTitle('📈 Daily Load Profile vs. Solar Generation', 'Comparison of average daily demand and solar power potential'),
+                title: chart1Title(0),
                 hovermode: 'x unified', template: 'plotly_white',
                 xaxis: axTime(), yaxis: axPower(),
                 legend: { orientation: 'v', yanchor: 'top', y: 1, xanchor: 'left', x: 1.02 },
@@ -1877,8 +2120,12 @@
                         annualTotalMWh: importedPVSystData.annualTotalMWh,
                         avgDailyKwh: importedPVSystData.avgDailyKwh,
                         hourlyMeanProfile: importedPVSystData.hourlyMeanProfile,
-                        monthlySummary: importedPVSystData.monthlySummary
+                        monthlySummary: importedPVSystData.monthlySummary,
+                        hourlyData: (importedPVSystData.hourlyData || []).map(h => ({
+                            month: h.month, day: h.day, hour: h.hour, eGridKw: h.eGridKw
+                        }))
                     } : null,
+                    importedPVSystReport: importedPVSystReport,
                     activeSolarSource: activeSolarSource,
                     ampConversion: lastAmpConversion
                 };
@@ -1905,6 +2152,10 @@
                     activeSolarSource = payload.activeSolarSource || 'pvsyst';
                     updatePVSystUI();
                 }
+                // The sizing inputs are not saved, so without this they would fall back to
+                // their defaults on every reload and have to be typed in again.
+                importedPVSystReport = payload.importedPVSystReport || null;
+                syncPVSystSizing();
 
                 if (!payload.rawDataPoints || payload.rawDataPoints.length === 0) {
                     if (importedPVSystData) {
@@ -2100,6 +2351,31 @@
                 }
             });
         }
+
+        // The report has its own dropzone, because it fills different things from the CSV.
+        (function wirePVSystReportDropzone() {
+            const dz = document.getElementById('pvsystReportDropzone');
+            const input = document.getElementById('pvsystReportInput');
+            if (!dz || !input) return;
+            dz.addEventListener('click', (e) => {
+                if (e.target.tagName && e.target.tagName.toLowerCase() === 'button') return;
+                input.click();
+            });
+            dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
+            dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+            dz.addEventListener('drop', (e) => {
+                e.preventDefault();
+                dz.classList.remove('dragover');
+                if (e.dataTransfer.files.length > 0) handlePVSystUpload(Array.from(e.dataTransfer.files));
+            });
+            input.addEventListener('click', (e) => e.stopPropagation());
+            input.addEventListener('change', (e) => {
+                if (e.target.files.length > 0) {
+                    handlePVSystUpload(Array.from(e.target.files));
+                    input.value = '';
+                }
+            });
+        })();
 
         function parsePVSystContent(textOrBuffer, fileName) {
             let text = '';
@@ -2319,9 +2595,236 @@
             };
         }
 
+        // --- PVsyst PDF report ----------------------------------------------------
+        // The hourly CSV holds only date and E_Grid. System size and inverter power are not
+        // in it as figures, only in a free-text variant name, so they come from the report.
+        // pdf.js is loaded on the first PDF rather than with the page: most sessions never
+        // need it. The summary is on page 2, but the monthly table moves with the report's
+        // length, so every page is read.
+        const PDFJS_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/';
+        const PVSYST_REPORT_MAX_PAGES = 60;
+        // kWh/kWp/year. The four real Thai reports this was checked on ran 1,371 to 1,412.
+        const PVSYST_TYPICAL_YIELD = 1400;
+        let pdfJsLoading = null;
+
+        function loadPdfJs() {
+            if (!pdfJsLoading) {
+                pdfJsLoading = new Promise((resolve, reject) => {
+                    const script = document.createElement('script');
+                    script.src = PDFJS_BASE + 'pdf.min.js';
+                    script.onload = () => {
+                        window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_BASE + 'pdf.worker.min.js';
+                        resolve(window.pdfjsLib);
+                    };
+                    script.onerror = () => {
+                        pdfJsLoading = null;   // allow a retry once the network is back
+                        reject(new Error('โหลดตัวอ่าน PDF ไม่สำเร็จ กรุณาตรวจสอบอินเทอร์เน็ต'));
+                    };
+                    document.head.appendChild(script);
+                });
+            }
+            return pdfJsLoading;
+        }
+
+        // Rebuilds visual lines, because the report's labels and values are separate text
+        // runs that only sit next to each other by position on the page.
+        async function readPdfText(arrayBuffer, maxPages) {
+            const pdfjs = await loadPdfJs();
+            const doc = await pdfjs.getDocument({ data: arrayBuffer }).promise;
+            const lines = [];
+            for (let p = 1; p <= Math.min(doc.numPages, maxPages); p++) {
+                const content = await (await doc.getPage(p)).getTextContent();
+                const rows = {};
+                content.items.forEach(item => {
+                    if (!item.str.trim()) return;
+                    const y = Math.round(item.transform[5]);
+                    (rows[y] = rows[y] || []).push(item);
+                });
+                Object.keys(rows).map(Number).sort((a, b) => b - a).forEach(y => {
+                    lines.push(rows[y].sort((a, b) => a.transform[4] - b.transform[4])
+                        .map(item => item.str.trim()).join(' '));
+                });
+            }
+            return lines.join('\n');
+        }
+
+        const PVSYST_MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+            'August', 'September', 'October', 'November', 'December'];
+
+        // The "Balances and main results" table. Columns are found by name, and the energy
+        // unit is read from the unit row because PVsyst scales it to MWh on larger systems.
+        function parsePVSystMonthlyTable(text) {
+            const start = text.indexOf('Balances and main results');
+            if (start < 0) return null;
+            const lines = text.slice(start).split('\n');
+            const cols = (lines[1] || '').trim().split(/\s+/);
+            const units = (lines[2] || '').trim().split(/\s+/);
+            const at = name => cols.indexOf(name);
+            if (['GlobInc', 'T_Amb', 'EArray', 'E_Grid', 'PR'].some(name => at(name) < 0)) return null;
+            const kwh = (values, name) => values[at(name)] * (units[at(name)] === 'MWh' ? 1000 : 1);
+
+            const rows = {};
+            lines.slice(3, 20).forEach(line => {
+                const parts = line.trim().split(/\s+/);
+                if (parts.length !== cols.length + 1) return;
+                const values = parts.slice(1).map(Number);
+                if (values.some(isNaN)) return;
+                rows[parts[0]] = {
+                    globInc: values[at('GlobInc')],
+                    tAmb: values[at('T_Amb')],
+                    eArrayKwh: kwh(values, 'EArray'),
+                    eGridKwh: kwh(values, 'E_Grid'),
+                    pr: values[at('PR')]
+                };
+            });
+            const months = PVSYST_MONTH_NAMES.map(name => rows[name]);
+            if (months.some(m => !m) || !rows.Year) return null;
+            return { months, year: rows.Year };
+        }
+
+        function parsePVSystReportText(text) {
+            if (!/PVsyst/i.test(text)) return null;
+            const num = s => parseFloat(String(s).replace(/,/g, ''));
+            const scaled = (m, base) => m ? num(m[1]) * ({ k: 1, M: 1000, G: 1000000 }[m[2]] || 1) : base;
+            // Per-array blocks further on repeat "Total power", so the summary comes first.
+            const summaryAt = text.indexOf('System information');
+            const summary = summaryAt >= 0 ? text.slice(summaryAt) : text;
+
+            const pnomKw = scaled(summary.match(/Pnom total\s+([\d.,]+)\s*([kM])Wp/), NaN);
+            const inverterKw = scaled(summary.match(/Total power\s+([\d.,]+)\s*([kM])Wac/), NaN);
+            if (!isFinite(pnomKw) || !isFinite(inverterKw)) return null;
+
+            // Pnom is printed to whole kW. Modules x rating gives the exact size whenever the
+            // array uses one module rating and the two agree.
+            let kwp = pnomKw;
+            const modules = summary.match(/Nb\. of modules\s+([\d.,]+)/);
+            const ratings = new Set(Array.from(text.matchAll(/Unit Nom\. Power\s+([\d.]+)\s*Wp/g), m => m[1]));
+            if (modules && ratings.size === 1) {
+                const exact = num(modules[1]) * parseFloat(Array.from(ratings)[0]) / 1000;
+                if (Math.abs(exact - pnomKw) / pnomKw < 0.01) kwp = parseFloat(exact.toFixed(2));
+            }
+
+            const specific = summary.match(/Specific production\s+([\d.,]+)\s*kWh\/kWp/);
+            const pr = summary.match(/Perf\. Ratio PR\s+([\d.,]+)\s*%/);
+            const project = text.match(/^Project:\s*(.+)$/m);
+            const variant = text.match(/^Variant:\s*(.+)$/m);
+            return {
+                project: project ? project[1].trim() : '',
+                variant: variant ? variant[1].trim() : '',
+                kwp,
+                inverterKw,
+                specificYield: specific ? num(specific[1]) : null,
+                performanceRatio: pr ? num(pr[1]) : null,
+                monthly: parsePVSystMonthlyTable(text),
+                producedKwh: scaled(summary.match(/Produced Energy\s+([\d.,]+)\s*([kMG])Wh\/year/), null)
+            };
+        }
+
+        function applyPVSystReport(report) {
+            document.getElementById('kwpInput').value = report.kwp;
+            document.getElementById('invInput').value = report.inverterKw;
+            if (report.specificYield) {
+                document.getElementById('solarPshInput').value = (report.specificYield / 365).toFixed(2);
+            }
+        }
+
+        // Fills the sizing inputs from whatever PVsyst data is loaded, so an import never
+        // leaves the 1000 kWp / 500 kW defaults in place: those would price the wrong system
+        // and clip the E_Grid curve. A CSV carries no size at all, so without a report the
+        // kWp is worked back from its yearly energy and flagged as an estimate.
+        function syncPVSystSizing() {
+            if (importedPVSystReport) {
+                applyPVSystReport(importedPVSystReport);
+            } else if (importedPVSystData) {
+                applyPVSystReport(estimatePVSystSizing(importedPVSystData));
+            }
+            renderPVSystReportStatus();
+        }
+
+        function estimatePVSystSizing(pvsyst) {
+            return {
+                kwp: Math.round(pvsyst.annualTotalMWh * 1000 / PVSYST_TYPICAL_YIELD),
+                // E_Grid is already AC output, so its own peak is the limit that clips nothing.
+                inverterKw: Math.ceil(pvsyst.peakPowerKw),
+                specificYield: PVSYST_TYPICAL_YIELD
+            };
+        }
+
+        // Report and CSV are exported separately, so they can come from different variants.
+        // The names decide it: two revisions of one site can sit only 2% apart in energy, and
+        // their file names need not match. Energy is the check for when a name is missing or
+        // was left unchanged. A long name can wrap in the PDF, so one may be a prefix of the other.
+        function pvsystReportMismatch() {
+            const report = importedPVSystReport;
+            if (!report || !importedPVSystData) return false;
+            const clean = v => String(v || '').replace(/\s+/g, ' ').trim();
+            const inReport = clean(report.variant);
+            const inCsv = clean(importedPVSystData.meta && importedPVSystData.meta.variant);
+            if (inReport && inCsv && !inReport.startsWith(inCsv) && !inCsv.startsWith(inReport)) return true;
+            if (!report.producedKwh) return false;
+            const csvKwh = importedPVSystData.annualTotalMWh * 1000;
+            return Math.abs(csvKwh - report.producedKwh) / report.producedKwh > 0.03;
+        }
+
+        function renderPVSystReportStatus(errorText) {
+            const el = document.getElementById('pvsystReportStatus');
+            if (!el) return;
+            const report = importedPVSystReport;
+            let text = '';
+            let warn = false;
+            if (errorText) {
+                text = errorText;
+                warn = true;
+            } else if (report) {
+                text = `📄 ${report.project || 'PVsyst Report'}: ${report.kwp.toLocaleString()} kWp · ` +
+                    `Inverter ${report.inverterKw.toLocaleString()} kW` +
+                    (report.specificYield ? ` · PSH ${(report.specificYield / 365).toFixed(2)}` : '') +
+                    (report.performanceRatio ? ` · PR ${report.performanceRatio}%` : '');
+                if (!importedPVSystData) {
+                    text += ' — ยังต้องใช้ไฟล์ Hourly CSV สำหรับกราฟกำลังผลิตรายชั่วโมง';
+                } else if (pvsystReportMismatch()) {
+                    warn = true;
+                    text += ` — ⚠️ Report กับ CSV คนละ Variant จึงไม่ใช้ตาราง Balances: ` +
+                        `Report "${report.variant || '?'}" / CSV "${importedPVSystData.meta.variant || '?'}"`;
+                }
+            } else if (importedPVSystData) {
+                const estimate = estimatePVSystSizing(importedPVSystData);
+                text = `⚠️ ${estimate.kwp.toLocaleString()} kWp เป็นค่าประมาณจากพลังงานใน CSV · ` +
+                    `Inverter ${estimate.inverterKw.toLocaleString()} kW จาก Peak E_Grid — ` +
+                    `ใส่ PDF Report เพื่อใช้ค่าจริงก่อนคำนวณเงินลงทุน`;
+                warn = true;
+            }
+            el.textContent = text;
+            el.style.display = text ? 'block' : 'none';
+            el.classList.toggle('is-warn', warn);
+        }
+
+        async function importPVSystReport(file) {
+            try {
+                renderPVSystReportStatus(`⏳ กำลังอ่าน ${file.name}...`);
+                const text = await readPdfText(await file.arrayBuffer(), PVSYST_REPORT_MAX_PAGES);
+                const report = parsePVSystReportText(text);
+                if (!report) {
+                    renderPVSystReportStatus(`❌ ไม่พบ Pnom total และ Total power ใน ${file.name} กรุณาใช้ไฟล์ PVsyst Simulation Report`);
+                    return;
+                }
+                importedPVSystReport = report;
+                syncPVSystSizing();
+                updateDashboard();
+                saveImportedState(lastUploadedFiles.map(f => f.name));
+            } catch (err) {
+                console.error('Error reading PVsyst report', err);
+                renderPVSystReportStatus(`❌ อ่านไฟล์ ${file.name} ไม่สำเร็จ: ${err.message}`);
+            }
+        }
+
         function handlePVSystUpload(files) {
             if (!files || files.length === 0) return;
-            const file = files[0];
+            const list = Array.from(files);
+            const report = list.find(f => /\.pdf$/i.test(f.name));
+            if (report) importPVSystReport(report);
+            const file = list.find(f => !/\.pdf$/i.test(f.name));
+            if (!file) return;
             const statusEl = document.getElementById('pvsystStatus');
             if (statusEl) statusEl.innerHTML = `⏳ กำลังอ่านข้อมูล PVSyst จาก ${file.name}...`;
 
@@ -2338,6 +2841,7 @@
                     activeSolarSource = 'pvsyst';
 
                     updatePVSystUI();
+                    syncPVSystSizing();
                     if (!rawDataPoints || rawDataPoints.length === 0) {
                         // No real load uploaded - rebuild chart1's axis now so the per-month PVSyst
                         // comparison traces show up immediately, not only after the period toggle
@@ -2475,10 +2979,12 @@
 
         function clearPVSystData() {
             importedPVSystData = null;
+            importedPVSystReport = null;
             activeSolarSource = 'formula';
             const input = document.getElementById('pvsystFileInput');
             if (input) input.value = '';
             updatePVSystUI();
+            renderPVSystReportStatus();
             if (monthsAreSolar) {
                 // The per-month traces on chart1 were built from the PVSyst data we just cleared.
                 monthsAreSolar = false;
@@ -2761,21 +3267,45 @@
             return isNaN(d.getTime()) ? null : d;
         }
 
+        // The same report also comes as an ".xls" that is really a web page opening with
+        // a <meta> tag. SheetJS only recognises HTML by an opening <html> or <table>, so
+        // it reads this one as delimited text and hands back the page source, split at
+        // every semicolon of its stylesheet. Reading the table with the browser's own
+        // parser gives the same rows the Excel edition has. Each cell is expanded by its
+        // colspan so the readings stay under their RATE A / B / C headings.
+        function peaHtmlReportGrid(bytes) {
+            const head = new TextDecoder('utf-8').decode(bytes.subarray(0, 64));
+            if (!/^\s*<meta\b/i.test(head)) return null;
+            const html = new TextDecoder('utf-8').decode(bytes);
+            const doc = new DOMParser().parseFromString(html, 'text/html');
+            return Array.from(doc.querySelectorAll('tr')).map(tr => {
+                const row = [];
+                Array.from(tr.cells).forEach(td => {
+                    row.push(td.textContent.trim() || null);
+                    for (let i = 1; i < td.colSpan; i++) row.push(null);
+                });
+                return row;
+            });
+        }
+
         function convertPeaAmiGrid(grid) {
             if (!grid || grid.length < 2) return null;
 
-            // Both halves of the signature are required. The Thai word for "time" on its
-            // own would be far too easy to hit by accident in some other export.
+            // Both halves of the signature are required: the rate columns, and a time
+            // column named in Thai or - in the HTML edition, which leaves that heading
+            // blank - already holding a meter timestamp on the very next row. Either
+            // one alone would be far too easy to hit by accident in some other export.
             let headerRow = -1, timeCol = -1;
             const rateCols = [];
             for (let r = 0; r < Math.min(grid.length, 60); r++) {
                 if (!grid[r]) continue;
                 const cells = grid[r].map(c => String(c == null ? '' : c).trim());
-                const t = cells.indexOf('เวลา');
-                if (t < 0) continue;
                 const rates = [];
                 cells.forEach((c, i) => { if (PEA_RATE_RE.test(c)) rates.push(i); });
                 if (rates.length < 2) continue;
+                let t = cells.indexOf('เวลา');
+                if (t < 0) t = (grid[r + 1] || []).findIndex(v => peaAmiTimestamp(v));
+                if (t < 0) continue;
                 headerRow = r; timeCol = t; rateCols.push.apply(rateCols, rates);
                 break;
             }
@@ -2850,12 +3380,16 @@
                         // serial, and that conversion lands about 4 s late (12:30:01 reads back
                         // as 12:30:05). With 1-minute data that is enough to drop a reading into
                         // the neighbouring minute, which skews the per-minute averaged profile.
-                        const workbook = XLSX.read(new Uint8Array(arrayBuffer), { type: 'array', cellDates: true });
-                        const firstSheetName = workbook.SheetNames[0];
-                        const sheet = workbook.Sheets[firstSheetName];
+                        const bytes = new Uint8Array(arrayBuffer);
+                        let grid = peaHtmlReportGrid(bytes);
+                        if (!grid) {
+                            const workbook = XLSX.read(bytes, { type: 'array', cellDates: true });
+                            const firstSheetName = workbook.SheetNames[0];
+                            const sheet = workbook.Sheets[firstSheetName];
 
-                        // Convert sheet to 2D array
-                        let grid = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: null });
+                            // Convert sheet to 2D array
+                            grid = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: null });
+                        }
 
                         // Only the dedicated current-file dropzone converts Amp to kW.
                         // The normal load path never guesses at it, so a kW file whose

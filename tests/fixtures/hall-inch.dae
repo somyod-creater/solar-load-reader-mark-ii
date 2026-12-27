@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+<asset><unit name="inch" meter="0.0254"/><up_axis>Z_UP</up_axis></asset>
+<library_geometries>
+<geometry id="hall"><mesh><source id="hall-p"><float_array id="hall-a" count="24">0.0000 0.0000 0.0000 787.4016 0.0000 0.0000 787.4016 393.7008 0.0000 0.0000 393.7008 0.0000 0.0000 0.0000 236.2205 787.4016 0.0000 236.2205 787.4016 393.7008 236.2205 0.0000 393.7008 236.2205</float_array><technique_common><accessor source="#hall-a" count="8" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common></source><vertices id="hall-v"><input semantic="POSITION" source="#hall-p"/></vertices><triangles count="12" material="m"><input semantic="VERTEX" source="#hall-v" offset="0"/><p>0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7</p></triangles></mesh></geometry>
+<geometry id="tower"><mesh><source id="tower-p"><float_array id="tower-a" count="24">314.9606 -157.4803 0.0000 472.4409 -157.4803 0.0000 472.4409 0.0000 0.0000 314.9606 0.0000 0.0000 314.9606 -157.4803 472.4409 472.4409 -157.4803 472.4409 472.4409 0.0000 472.4409 314.9606 0.0000 472.4409</float_array><technique_common><accessor source="#tower-a" count="8" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common></source><vertices id="tower-v"><input semantic="POSITION" source="#tower-p"/></vertices><triangles count="12" material="m"><input semantic="VERTEX" source="#tower-v" offset="0"/><p>0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7</p></triangles></mesh></geometry>
+</library_geometries>
+<library_visual_scenes><visual_scene id="s">
+<node id="hall-n"><instance_geometry url="#hall"/></node>
+<node id="tower-n"><instance_geometry url="#tower"/></node>
+</visual_scene></library_visual_scenes>
+<scene><instance_visual_scene url="#s"/></scene>
+</COLLADA>
