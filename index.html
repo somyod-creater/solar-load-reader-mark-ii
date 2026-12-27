@@ -264,28 +264,19 @@
             <section class="chart-card">
             <div id="chart7"></div>
             <div class="chart-caption">
-                <b>Imported Net Load:</b> ใช้ <b>Import (kWh)</b> = โหลดคงเหลือปัจจุบัน (หลังหักโซลาร์ Phase 1
-                ที่ติดอยู่แล้ว) เป็นฐาน แล้วหักด้วย <b>Designed Solar Phase 2</b> ที่กำลังจะติดตั้ง → <b>Net Load =
-                    Import − Phase 2</b> คือโหลดที่ยังต้องซื้อจากกริดหลังติด Phase 2 (เส้น Consumption =
-                โหลดเดิมก่อนมีโซลาร์, Solar Phase 1 = Inverter Yield ปัจจุบัน)
+                💡 <b>Layered Load &amp; Solar Coverage:</b> ระบบจะตรวจจับอัตโนมัติว่าไฟล์ที่อัปโหลดมี <b>โซลาร์เดิมของลูกค้า</b> หรือไม่ — หากมี จะแสดงชั้น <span class="tag" style="background:#0284c7;">โซลาร์เดิม</span> เป็นฐานล่าง แล้วซ้อนทับด้วยชั้น <span class="tag" style="background:#16a34a;">+ โซลาร์ใหม่ของเรา</span> ครอบโหลดลูกค้า (<span class="tag" style="background:#475569;">Consumption</span>) พร้อมเส้น <span class="tag" style="background:#ff6d00;">Net Load เหลือซื้อไฟหลวง</span> (หากลูกค้าไม่มีโซลาร์เดิม ระบบจะซ่อนชั้นโซลาร์เดิมให้อัตโนมัติ)
             </div>
             </section>
             <section class="chart-card">
             <div id="chart3"></div>
             <div class="chart-caption">
-                💡 <b>Solar Only (No Battery):</b> The <span class="tag" style="background:#ff6d00;">orange line</span>
-                represents the net power <b>still purchased from the grid</b>. The key issue is the <span class="tag"
-                    style="background:#e53935;">red area</span> at noon, which represents surplus solar generation that
-                is <b>curtailed/wasted</b> due to lack of storage. This illustrates why a battery system is beneficial.
+                💡 <b>On-Grid (Solar Only):</b> แสดงการทำงานร่วมกันของ <span class="tag" style="background:#0284c7;">โซลาร์เดิม (ถ้ามี)</span> + <span class="tag" style="background:#16a34a;">โซลาร์ใหม่ของเรา</span> เทียบกับโหลดลูกค้า โดยเส้น <span class="tag" style="background:#ff6d00;">สีส้ม</span> คือไฟที่ยังต้องซื้อจากการไฟฟ้า และพื้นที่ <span class="tag" style="background:#e53935;">สีแดง</span> ช่วงเที่ยงคือไฟโซลาร์ที่เกินโหลดและถูกตัดทิ้ง (Zero-Export Curtailment)
             </div>
             </section>
             <section class="chart-card">
             <div id="chart4"></div>
             <div class="chart-caption">
-                💡 <b>With BESS Battery:</b> The <span class="tag" style="background:#e91e63;">pink area</span> shows
-                the <b>peak demand shaved by the battery (Peak Shaving)</b>. The battery stores surplus midday solar
-                energy and discharges it during peak periods, flattening the net grid demand profile to reduce both
-                energy charges and Peak Demand charges (Demand Charge).
+                💡 <b>Hybrid (Solar + BESS):</b> เก็บไฟโซลาร์ส่วนเกินช่วงกลางวัน <span class="tag" style="background:#d97706;">(สีเหลืองทอง)</span> เข้าแบตเตอรี่ แล้วปล่อยออกมาตัดยอดพีคช่วงเย็น <span class="tag" style="background:#9333ea;">(สีม่วง Peak Shaving)</span> กดเส้น <span class="tag" style="background:#ff6d00;">Net Load ซื้อไฟหลวง</span> ให้แบนราบลง ลดทั้งค่าหน่วยไฟ On-Peak และค่า Demand Charge
             </div>
             </section>
             <section class="chart-card">

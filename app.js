@@ -9,6 +9,9 @@
         var activeSolarSource = 'formula'; // 'formula' | 'pvsyst' | 'compare'
         var monthsAreSolar = false; // true when data.months holds PVSyst per-month curves instead of real per-month load averages
         var compareTraceIndex = -1;
+        var existSolarTraceIndex = -1;
+        var remainLoadTraceIndex = -1;
+        var combinedSolarTraceIndex = -1;
         var lastUploadedFiles = [];
         var isBatchImporting = false;
         var plantReportNeedsRender = false;
@@ -672,6 +675,136 @@
                 `<b>${gap >= 0 ? '+' : ''}${gap.toFixed(1)}%</b> เทียบกับ ${averageDay} บาท/ปี หากคิดจากวันเฉลี่ย`;
         }
 
+        // Which columns of a load file describe solar the site already has.
+        // 'Active power' is only an inverter's output when the file also carries the site's
+        // consumption; on its own it is an ordinary meter's load.
+        function existingSolarColumns(headers) {
+            const norm = h => String(h || '').toLowerCase().replace(/\s+/g, ' ').trim();
+            const compact = h => norm(h).replace(/[^a-z0-9]/g, '');
+            const consumption = headers.find(h => ['consumptionkwh', 'consumptionkw'].includes(compact(h)))
+                || headers.find(h => norm(h).includes('consumption') && !norm(h).includes('self-consumption'));
+            const gridImport = headers.find(h => ['importkwh', 'importkw'].includes(compact(h)))
+                || headers.find(h => norm(h).includes('import'));
+            const gridExport = headers.find(h => ['exportkwh', 'exportkw'].includes(compact(h)));
+            let solar = headers.filter(h => norm(h).includes('inverter') && norm(h).includes('yield'));
+            if (!solar.length) solar = headers.filter(h => compact(h) === 'pvyieldkwh');
+            if (!solar.length && consumption) solar = headers.filter(h => compact(h) === 'activepowerkw');
+            // Solar output alone does not say what the site uses.
+            if (!consumption && !gridImport) solar = [];
+            return { consumption, gridImport, gridExport, solar };
+        }
+
+        let siteContextCache = null;
+
+        // Reads every row of the file, so the answer is kept until the load itself changes.
+        function getExistingSiteContext() {
+            const key = [data.overall_mean, plantReportData, importedNetLoadData, fusionSolarData, netLoadPeriod, times.length];
+            if (!siteContextCache || key.some((k, i) => k !== siteContextCache.key[i])) {
+                siteContextCache = { key, value: readExistingSiteContext() };
+            }
+            return siteContextCache.value;
+        }
+
+        function readExistingSiteContext() {
+            const n = times.length;
+            const loadBase = (data.overall_mean && data.overall_mean.length === n)
+                ? data.overall_mean.slice()
+                : new Array(n).fill(0);
+            const zeros = new Array(n).fill(0);
+
+            const hasRows = d => d && d.rows && d.rows.length > 0;
+            const src = hasRows(plantReportData) ? plantReportData : (hasRows(importedNetLoadData) ? importedNetLoadData : null);
+
+            let rawCons = null;
+            let rawExistPv = null;
+
+            if (src) {
+                const headers = [...new Set([
+                    ...(src.headers || []),
+                    ...((src.rows || []).flatMap(r => Object.keys(r.vals || {})))
+                ])];
+                const cols = existingSolarColumns(headers);
+                const consCol = cols.consumption;
+                const pvCols = cols.solar;
+
+                if (consCol || pvCols.length > 0) {
+                    const buckets = {};
+                    src.rows.forEach(r => {
+                        const d = r.time instanceof Date ? r.time : new Date(r.time);
+                        if (isNaN(d.getTime())) return;
+                        const clock = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+                        const slot = profileSlotLabel(d, clock);
+                        if (!buckets[slot]) buckets[slot] = { cons: 0, pv: 0, count: 0 };
+                        let pVal = 0;
+                        pvCols.forEach(col => { pVal += Math.max(0, Number(r.vals[col] ?? 0) || 0); });
+                        // No consumption column: what the site uses is what it bought plus what
+                        // its own solar made, less what it sent out.
+                        const cVal = consCol
+                            ? Number(r.vals[consCol] ?? 0)
+                            : Number(r.vals[cols.gridImport] ?? 0) + pVal - Number(r.vals[cols.gridExport] ?? 0);
+                        buckets[slot].cons += (isNaN(cVal) ? 0 : Math.max(0, cVal));
+                        buckets[slot].pv += (isNaN(pVal) ? 0 : pVal);
+                        buckets[slot].count += 1;
+                    });
+                    rawCons = times.map((slot, idx) => {
+                        const b = buckets[slot];
+                        return (b && b.count > 0) ? (b.cons / b.count) : loadBase[idx];
+                    });
+                    rawExistPv = times.map(slot => {
+                        const b = buckets[slot];
+                        return (b && b.count > 0) ? (b.pv / b.count) : 0;
+                    });
+                }
+            }
+
+            if ((!rawExistPv || !rawExistPv.some(v => v > 0.05)) &&
+                fusionSolarData && fusionSolarData.times && fusionSolarData.times.length > 0) {
+                const buckets = {};
+                for (let k = 0; k < fusionSolarData.times.length; k++) {
+                    const d = fusionSolarData.times[k] instanceof Date
+                        ? fusionSolarData.times[k]
+                        : new Date(fusionSolarData.times[k]);
+                    if (isNaN(d.getTime())) continue;
+                    const clock = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+                    const slot = profileSlotLabel(d, clock);
+                    if (!buckets[slot]) buckets[slot] = { cons: 0, pv: 0, count: 0 };
+                    buckets[slot].cons += Math.max(0, Number(fusionSolarData.consumption[k] || 0));
+                    buckets[slot].pv += Math.max(0, Number(fusionSolarData.activePower[k] || 0));
+                    buckets[slot].count += 1;
+                }
+                rawCons = times.map((slot, idx) => {
+                    const b = buckets[slot];
+                    return (b && b.count > 0) ? (b.cons / b.count) : loadBase[idx];
+                });
+                rawExistPv = times.map(slot => {
+                    const b = buckets[slot];
+                    return (b && b.count > 0) ? (b.pv / b.count) : 0;
+                });
+            }
+
+            const existingSolar = rawExistPv || zeros.slice();
+            const hasExistingSolar = existingSolar.some(v => v > 0.05);
+            const grossLoad = hasExistingSolar
+                ? loadBase.map((rem, i) => Math.max(rem, rawCons ? rawCons[i] : rem))
+                : loadBase.slice();
+            // Detect whether grossLoad actually differs from loadBase (i.e. loadBase is net remaining Import)
+            const loadIsNetImport = hasExistingSolar && (
+                fusionLoadIsGrid || grossLoad.some((g, i) => (g - loadBase[i]) > 0.05)
+            );
+            const existingCov = (hasExistingSolar && loadIsNetImport)
+                ? grossLoad.map((g, i) => Math.max(0, g - loadBase[i]))
+                : (hasExistingSolar ? grossLoad.map((g, i) => Math.min(g, existingSolar[i])) : zeros.slice());
+
+            return {
+                hasExistingSolar,
+                loadIsNetImport,
+                grossLoad,
+                remainingLoad: loadBase,
+                existingSolar,
+                existingCov
+            };
+        }
+
         function updateDashboard() {
             const kwp = parseFloat(document.getElementById('kwpInput').value) || 0;
             const invLimit = parseFloat(document.getElementById('invInput').value) || 0;
@@ -961,19 +1094,53 @@
             const kwpEstimated = !!importedPVSystData && !importedPVSystReport && activeSolarSource !== 'formula';
             const kwpLabel = `${kwpEstimated ? '≈ ' : ''}${kwp.toLocaleString('en-US')} kWp`;
 
-            // Chart 1 restyle based on activeSolarSource: 'formula' | 'pvsyst' | 'compare'
+            // Auto-detect existing site solar (Phase 1) & gross customer consumption
+            const siteCtx = getExistingSiteContext();
+            const hasExistPV = siteCtx.hasExistingSolar;
+            const gross_load_curve = siteCtx.grossLoad;
+            const exist_pv_curve = siteCtx.existingSolar;
+            const exist_cov_curve = siteCtx.existingCov;
+            const combined_solar_curve = solar_curve.map((s, i) => (hasExistPV ? exist_cov_curve[i] : 0) + s);
+
+            // Chart 1 restyle: Trace 0 = Customer Gross Load (Consumption), optional Existing PV + Remaining Load + Our Solar
+            const primaryLoadLabel = hasExistPV
+                ? '<b>🏭 Consumption — โหลดลูกค้าใช้จริง</b>'
+                : '<b>🏭 Customer Load — โหลดลูกค้า</b>';
+            Plotly.restyle('chart1', {
+                'y': [gross_load_curve],
+                'name': [primaryLoadLabel]
+            }, [0]);
+
+            if (existSolarTraceIndex >= 0) {
+                Plotly.restyle('chart1', {
+                    'y': [exist_pv_curve],
+                    'visible': [hasExistPV]
+                }, [existSolarTraceIndex]);
+            }
+            if (remainLoadTraceIndex >= 0) {
+                Plotly.restyle('chart1', {
+                    'y': [load_curve],
+                    'visible': [hasExistPV && siteCtx.loadIsNetImport]
+                }, [remainLoadTraceIndex]);
+            }
+            if (combinedSolarTraceIndex >= 0) {
+                Plotly.restyle('chart1', {
+                    'y': [combined_solar_curve],
+                    'name': [`<b>☀️ โซลาร์รวม [เดิม + ของเรา ${kwpLabel}]</b>`],
+                    'visible': [hasExistPV && showDesignedSolar]
+                }, [combinedSolarTraceIndex]);
+            }
+
             if (activeSolarSource === 'compare' && importedPVSystData && pvsyst_curve) {
-                // Primary trace: PVSyst simulation
                 Plotly.restyle('chart1', {
                     'y': [pvsyst_curve],
-                    'name': [`<b>☀️ PVSyst E_Grid (${kwpLabel})</b>`],
-                    'line': [{ shape: 'spline', color: '#f59e0b', width: 3, dash: 'solid' }],
-                    'fill': ['tozeroy'],
-                    'fillcolor': ['rgba(245, 158, 11, 0.20)'],
+                    'name': [`<b>☀️ โซลาร์ของเรา PVSyst (${kwpLabel})</b>`],
+                    'line': [{ shape: 'spline', color: '#22c55e', width: 3, dash: 'solid' }],
+                    'fill': [hasExistPV ? 'none' : 'tozeroy'],
+                    'fillcolor': ['rgba(34, 197, 94, 0.22)'],
                     'visible': [showDesignedSolar]
                 }, [solarTraceIndex]);
 
-                // Secondary comparison trace: Formula sine wave
                 if (compareTraceIndex !== undefined && compareTraceIndex >= 0) {
                     Plotly.restyle('chart1', {
                         'y': [formula_curve],
@@ -986,9 +1153,9 @@
             } else if (activeSolarSource === 'pvsyst' && importedPVSystData && pvsyst_curve) {
                 Plotly.restyle('chart1', {
                     'y': [solar_curve],
-                    'name': [`<b>☀️ Solar Gen (PVSyst E_Grid - ${kwpLabel})</b>`],
-                    'line': [{ shape: 'spline', color: '#f59e0b', width: 3, dash: 'solid' }],
-                    'fill': ['tozeroy'],
+                    'name': [`<b>☀️ โซลาร์ของเรา (PVSyst - ${kwpLabel})</b>`],
+                    'line': [{ shape: 'spline', color: '#f59e0b', width: 3, dash: hasExistPV ? 'dot' : 'solid' }],
+                    'fill': [hasExistPV ? 'none' : 'tozeroy'],
                     'fillcolor': ['rgba(245, 158, 11, 0.25)'],
                     'visible': [showDesignedSolar]
                 }, [solarTraceIndex]);
@@ -999,10 +1166,10 @@
             } else {
                 Plotly.restyle('chart1', {
                     'y': [solar_curve],
-                    'name': [`<b>⚙️ Solar Gen (${kwp} kWp)</b>`],
-                    'line': [{ shape: 'spline', color: '#4fc3f7', width: 3, dash: 'dot' }],
-                    'fill': ['tozeroy'],
-                    'fillcolor': ['rgba(79, 195, 247, 0.25)'],
+                    'name': [`<b>⚙️ โซลาร์ของเรา (${kwp} kWp)</b>`],
+                    'line': [{ shape: 'spline', color: '#22c55e', width: 3, dash: hasExistPV ? 'dot' : 'solid' }],
+                    'fill': [hasExistPV ? 'none' : 'tozeroy'],
+                    'fillcolor': ['rgba(34, 197, 94, 0.24)'],
                     'visible': [showDesignedSolar]
                 }, [solarTraceIndex]);
 
@@ -1011,51 +1178,47 @@
                 }
             }
 
-            // When the imported load is Grid power (already-solar site), relabel the black line and
-            // caption so it's clear this is net grid demand, not gross consumption.
-            const loadTraceName = fusionLoadIsGrid ? '<b>Grid Power (Net Load)</b>' : '<b>Overall Avg Load</b>';
-            Plotly.restyle('chart1', { name: [loadTraceName] }, [0]);
             const c1cap = document.getElementById('chart1Caption');
             if (c1cap) {
                 let sourceDesc = '';
                 if (activeSolarSource === 'pvsyst' && importedPVSystData) {
-                    sourceDesc = `<b style="color:#d97706;">☀️ แหล่งข้อมูล Solar: ข้อมูลจำลองจริง PVSyst (E_Grid)</b> · ขนาดติดตั้ง ${kwpLabel} · ผลิตรวม ${importedPVSystData.annualTotalMWh.toLocaleString()} MWh/ปี (เฉลี่ย ${importedPVSystData.avgDailyKwh.toLocaleString()} kWh/วัน)`;
+                    sourceDesc = `<b style="color:#d97706;">☀️ โซลาร์ของเรา: ข้อมูลจำลองจริง PVSyst (E_Grid)</b> · ขนาดติดตั้ง ${kwpLabel} · ผลิตรวม ${importedPVSystData.annualTotalMWh.toLocaleString()} MWh/ปี (เฉลี่ย ${importedPVSystData.avgDailyKwh.toLocaleString()} kWh/วัน)`;
                 } else if (activeSolarSource === 'compare' && importedPVSystData) {
-                    sourceDesc = `<b style="color:#7c3aed;">🔀 โหมดเปรียบเทียบ:</b> เส้นทึบสีส้ม = <b style="color:#d97706;">PVSyst Simulation E_Grid</b> (${kwpLabel}) เทียบกับ เส้นประสีม่วง = <b style="color:#7c3aed;">สูตรอุดมคติ</b> (${kwp} kWp)`;
+                    sourceDesc = `<b style="color:#7c3aed;">🔀 โหมดเปรียบเทียบ:</b> <b style="color:#22c55e;">PVSyst E_Grid</b> (${kwpLabel}) เทียบกับ <b style="color:#7c3aed;">สูตรคำนวณ</b> (${kwp} kWp)`;
                 } else {
-                    sourceDesc = `<b style="color:#0284c7;">⚙️ แหล่งข้อมูล Solar: สูตรอุดมคติ</b> · ${kwp} kWp · ยอดพีค ${(kwp * getSolarPeakRatio()).toFixed(0)} kW · PSH ${getSolarPSH()} ชม./วัน → ${solarDailyKwh(kwp).toFixed(0)} kWh/วัน`;
+                    sourceDesc = `<b style="color:#22c55e;">⚙️ โซลาร์ของเรา: สูตรคำนวณ</b> · ${kwp} kWp · ยอดพีค ${(kwp * getSolarPeakRatio()).toFixed(0)} kW · PSH ${getSolarPSH()} ชม./วัน → ${solarDailyKwh(kwp).toFixed(0)} kWh/วัน`;
                 }
-                const loadDesc = fusionLoadIsGrid
-                    ? 'เส้นสีดำคือ <b>Grid Power (โหลดสุทธิ)</b> ที่โรงงานดึงจากระบบจำหน่ายไฟฟ้า'
-                    : 'เส้นสีดำแสดง <b>กำลังไฟฟ้าที่โรงงานใช้งาน (Load)</b> แต่ละชั่วโมง';
-                c1cap.innerHTML = `💡 ${sourceDesc}<br>${loadDesc} และพื้นที่ใต้กราฟสีแสดงศักยภาพการผลิตไฟฟ้าของโซลาร์เซลล์ หากพื้นที่สีสูงกว่าเส้นสีดำหมายถึงมีพลังงานเหลือ (Surplus)` +
+                const loadDesc = hasExistPV
+                    ? 'ตรวจพบ <b>ระบบโซลาร์เดิมของลูกค้า (สีฟ้า)</b> ในไฟล์โหลด: แสดงครบทั้ง <b>โหลดลูกค้าใช้จริง (Consumption)</b>, <b>โซลาร์เดิม</b>, <b>โหลดคงเหลือหลังโซลาร์เดิม</b>, และ <b>โซลาร์ใหม่ของเราที่ติดเพิ่ม</b>'
+                    : 'ไม่พบระบบโซลาร์เดิมในไฟล์โหลด (ซ่อนเส้นโซลาร์เดิมอัตโนมัติ): แสดง <b>โหลดลูกค้า</b> เทียบกับ <b>กราฟโซลาร์ของเรา</b>';
+                c1cap.innerHTML = `💡 ${sourceDesc}<br>${loadDesc}` +
                     (yearSim ? curtailmentNote(yearSim, curtailed_no_bat_pct, average_day_rev_year, average_day_self_cons, batCap > 0 && batPower > 0, !!solarFromPVSyst) : '');
             }
 
-            // Chart 1 data labels: peak load & peak solar, each tied to its own trace
+            // Chart 1 data labels: peak load, peak existing solar (if present), & peak new solar
             const chart1Anns = [
-                { ann: peakAnn(times, load_curve, fusionLoadIsGrid ? 'Peak Grid' : 'Peak Load', '#000000', -35), traceIdx: 0 }
+                { ann: peakAnn(times, gross_load_curve, hasExistPV ? 'Peak Consumption' : 'Peak Load', '#000000', -35), traceIdx: 0 }
             ];
+            if (hasExistPV && existSolarTraceIndex >= 0) {
+                chart1Anns.push({ ann: peakAnn(times, exist_pv_curve, 'Peak โซลาร์เดิม', '#0284c7', -30), traceIdx: existSolarTraceIndex });
+            }
             if (showDesignedSolar) {
                 if (activeSolarSource === 'compare' && importedPVSystData && pvsyst_curve) {
-                    chart1Anns.push({ ann: peakAnn(times, pvsyst_curve, 'Peak PVSyst', '#d97706', -35), traceIdx: solarTraceIndex });
+                    chart1Anns.push({ ann: peakAnn(times, pvsyst_curve, 'Peak โซลาร์เรา', '#16a34a', -35), traceIdx: solarTraceIndex });
                     chart1Anns.push({ ann: peakAnn(times, formula_curve, 'Peak Formula', '#7c3aed', -55), traceIdx: compareTraceIndex >= 0 ? compareTraceIndex : null });
                 } else if (activeSolarSource === 'pvsyst' && importedPVSystData) {
-                    chart1Anns.push({ ann: peakAnn(times, solar_curve, 'Peak PVSyst', '#d97706', -35), traceIdx: solarTraceIndex });
+                    chart1Anns.push({ ann: peakAnn(times, hasExistPV ? combined_solar_curve : solar_curve, hasExistPV ? 'Peak โซลาร์รวม' : 'Peak PVSyst', '#16a34a', -35), traceIdx: hasExistPV ? combinedSolarTraceIndex : solarTraceIndex });
                 } else if (kwp > 0) {
-                    chart1Anns.push({ ann: peakAnn(times, solar_curve, 'Peak Solar', '#0288d1', -35), traceIdx: solarTraceIndex });
+                    chart1Anns.push({ ann: peakAnn(times, hasExistPV ? combined_solar_curve : solar_curve, hasExistPV ? 'Peak โซลาร์รวม' : 'Peak Solar', '#16a34a', -35), traceIdx: hasExistPV ? combinedSolarTraceIndex : solarTraceIndex });
                 }
             }
-            // Pointed at the widest part of the solar curve above the load. The year can have
-            // surplus days while the average day has none, and then there is nothing to point
-            // at, so the box sits in the corner. With no load on file all of it would read as
-            // surplus, so nothing is shown.
             if (showDesignedSolar && rawDataPoints.length > 0 && (maxCurtailmentNoBat > 0 || (yearSim && yearSim.pct > 0))) {
                 const curtailText = yearSim
                     ? `⚡ Annual Curtailment: <b>${yearSim.pct.toFixed(1)}%</b><br>Mon–Fri ${yearSim.weekdayPct == null ? '—' : yearSim.weekdayPct.toFixed(1) + '%'} · Sat–Sun ${yearSim.weekendPct == null ? '—' : yearSim.weekendPct.toFixed(1) + '%'}`
                     : `⚡ Avg Curtailment: <b>${curtailed_no_bat_pct.toFixed(1)}%</b><br>${fmtKwh(curtailed_no_bat)} kWh/Day`;
+                const baseAtPeak = hasExistPV ? gross_load_curve[peakIdxNoBat] : load_curve[peakIdxNoBat];
                 const curtailPlace = maxCurtailmentNoBat > 0
-                    ? { x: peakTimeNoBat, y: load_curve[peakIdxNoBat] + maxCurtailmentNoBat / 2, xref: 'x', yref: 'y', showarrow: true, arrowhead: 2, arrowcolor: '#e53935', ax: -80, ay: -80 }
+                    ? { x: peakTimeNoBat, y: baseAtPeak + maxCurtailmentNoBat / 2, xref: 'x', yref: 'y', showarrow: true, arrowhead: 2, arrowcolor: '#e53935', ax: hasExistPV ? -190 : -80, ay: hasExistPV ? -45 : -75 }
                     : { x: 0.02, y: 0.95, xref: 'paper', yref: 'paper', xanchor: 'left', showarrow: false };
                 chart1Anns.push({
                     ann: {
@@ -1064,45 +1227,157 @@
                         bgcolor: 'rgba(255,235,235,0.9)', bordercolor: '#e53935', borderwidth: 1,
                         font: { size: 12, color: '#c62828' }
                     },
-                    traceIdx: solarTraceIndex
+                    traceIdx: hasExistPV ? combinedSolarTraceIndex : solarTraceIndex
                 });
             }
             setPeakAnnotations('chart1', chart1Anns);
             Plotly.relayout('chart1', { title: chart1Title(showDesignedSolar ? kwp : 0, kwpEstimated) });
 
-            // Update Chart 3 (Solar Only)
-            Plotly.restyle('chart3', { 'y': [load_curve] }, [0]);
-            Plotly.restyle('chart3', { 'y': [solar_actual_no_bat] }, [1]);
-            Plotly.restyle('chart3', { 'y': [solar_curve] }, [2]);
-            Plotly.restyle('chart3', { 'y': [net_curve_no_bat] }, [3]);
+            // Update Chart 3 (On-Grid / Solar Only) — Layered Existing PV (if any) + Our New Solar + Customer Load + Net Load
+            const baseOld = hasExistPV ? exist_cov_curve : new Array(times.length).fill(0);
+            const c3_our_used_top = solar_actual_no_bat.map((u, i) => baseOld[i] + u);
+            const c3_our_pot_top = solar_curve.map((s, i) => Math.max(c3_our_used_top[i], baseOld[i] + s));
+            const chart3Dynamic = [
+                ...(hasExistPV ? [{
+                    x: times, y: exist_cov_curve,
+                    mode: 'lines', name: '<b>☀️ โซลาร์เดิมช่วยจ่าย (Existing PV)</b>',
+                    line: { shape: 'spline', color: '#38bdf8', width: 1.5 },
+                    fill: 'tozeroy', fillcolor: 'rgba(56, 189, 248, 0.30)'
+                }] : []),
+                ...(showDesignedSolar ? [
+                    {
+                        x: times, y: c3_our_used_top,
+                        mode: 'lines', name: hasExistPV ? `<b>☀️ + โซลาร์ของเราครอบโหลดเพิ่ม (${kwpLabel})</b>` : `<b>☀️ โซลาร์ของเราช่วยจ่าย (Used)</b>`,
+                        line: { shape: 'spline', color: '#22c55e', width: 2.2 },
+                        fill: hasExistPV ? 'tonexty' : 'tozeroy', fillcolor: 'rgba(34, 197, 94, 0.32)'
+                    },
+                    {
+                        x: times, y: c3_our_pot_top,
+                        mode: 'lines', name: '<b>⚡ ไฟโซลาร์เกินโหลด (Curtailed)</b>',
+                        line: { shape: 'spline', color: '#ef4444', width: 1.3, dash: 'dash' },
+                        fill: 'tonexty', fillcolor: 'rgba(239, 68, 68, 0.30)'
+                    }
+                ] : []),
+                ...(hasExistPV ? [{
+                    x: times, y: exist_pv_curve,
+                    mode: 'lines', name: '<b>☀️ เส้นกราฟโซลาร์เดิม (Existing PV Curve)</b>',
+                    line: { shape: 'spline', color: '#0284c7', width: 2.2 }
+                }] : []),
+                ...(hasExistPV && showDesignedSolar ? [{
+                    x: times, y: solar_curve,
+                    mode: 'lines', name: `<b>☀️ เส้นกราฟโซลาร์ของเราเดี่ยว (${kwpLabel})</b>`,
+                    line: { shape: 'spline', color: '#4ade80', width: 1.8, dash: 'dot' }
+                }] : []),
+                ...(hasExistPV && siteCtx.loadIsNetImport ? [{
+                    x: times, y: load_curve,
+                    mode: 'lines', name: '<b>📉 โหลดหลังโซลาร์เดิม (ก่อนติดเรา)</b>',
+                    line: { shape: 'spline', color: '#94a3b8', width: 1.6, dash: 'dash' }
+                }] : []),
+                {
+                    x: times, y: gross_load_curve,
+                    mode: 'lines', name: hasExistPV ? '<b>🏭 Consumption — โหลดลูกค้าใช้จริง</b>' : '<b>🏭 Average Load — โหลดลูกค้า</b>',
+                    line: { shape: 'spline', color: 'black', width: 3 }
+                },
+                {
+                    x: times, y: net_curve_no_bat,
+                    mode: 'lines', name: '<b>🔌 Net Load — เหลือซื้อไฟหลวง (On-Grid)</b>',
+                    line: { shape: 'spline', color: '#ff6d00', width: 2.8 }
+                }
+            ];
+            const layout3 = LAYOUT_3();
+            layout3.annotations = [
+                ...(curtailed_no_bat > 0 ? [{
+                    x: peakTimeNoBat, y: c3_our_pot_top[peakIdxNoBat],
+                    xref: 'x', yref: 'y',
+                    text: `⚡ Wasted Solar (${yearSolar ? 'Annual' : 'Average Day'})<br><b>${label_waste.toFixed(1)} kWh/Day</b><br><b>${label_waste_pct.toFixed(1)}% of generated</b>`,
+                    showarrow: true, arrowhead: 2, arrowcolor: '#e53935', ax: -85, ay: -55,
+                    bgcolor: 'rgba(255,235,235,0.92)', bordercolor: '#e53935', borderwidth: 1, font: { size: 12.5, color: '#c62828' }
+                }] : []),
+                peakAnn(times, net_curve_no_bat, 'Grid Peak', '#ff6d00', 35)
+            ];
+            Plotly.react('chart3', chart3Dynamic, layout3, PLOT_CONFIG);
 
-            // Update Chart 4 (Solar + BESS)
-            const shaved_bat = load_curve.map((l, i) => Math.max(0, l - net_curve_bat[i]));
-            // Curtailment envelope: solar potential, but never below what's actually used+stored (avoids inverted fill)
+            // Update Chart 4 (Hybrid Solar + BESS) — Layered Existing PV (if any) + Direct Solar + BESS Charge + Evening Peak Shaving
+            const direct_bat_curve = batResult.direct_curve;
             const curtail_top = solar_curve.map((s, i) => Math.max(s, solar_actual_bat[i]));
-            Plotly.restyle('chart4', { 'y': [load_curve] }, [0]);
-            Plotly.restyle('chart4', { 'y': [solar_actual_no_bat] }, [1]);
-            Plotly.restyle('chart4', { 'y': [solar_actual_bat] }, [2]);
-            Plotly.restyle('chart4', { 'y': [curtail_top] }, [3]); // Curtailment top = solar potential (red fill down to solar used+stored)
-            Plotly.restyle('chart4', { 'y': [net_curve_bat] }, [4]);
-            Plotly.restyle('chart4', { 'y': [load_curve], 'customdata': [shaved_bat] }, [5]); // Peak Shaving band (fills net→load)
-            Plotly.restyle('chart4', { 'y': [bess_discharge_curve] }, [6]);
-            Plotly.restyle('chart4', { 'y': [soc_percent_curve] }, [7]);
+            const c4_direct_top = direct_bat_curve.map((d, i) => baseOld[i] + d);
+            const c4_stored_top = solar_actual_bat.map((sa, i) => Math.max(c4_direct_top[i], baseOld[i] + sa));
+            const c4_pot_top = curtail_top.map((ct, i) => Math.max(c4_stored_top[i], baseOld[i] + ct));
+            const before_bess_net = net_curve_bat.map((n, i) => n + bess_discharge_curve[i]);
+
+            const chart4Dynamic = [
+                ...(hasExistPV ? [{
+                    x: times, y: exist_cov_curve,
+                    mode: 'lines', name: '<b>☀️ โซลาร์เดิมช่วยจ่าย (Existing PV)</b>',
+                    line: { shape: 'spline', color: '#38bdf8', width: 1.5 },
+                    fill: 'tozeroy', fillcolor: 'rgba(56, 189, 248, 0.30)'
+                }] : []),
+                ...(showDesignedSolar ? [
+                    {
+                        x: times, y: c4_direct_top,
+                        mode: 'lines', name: hasExistPV ? `<b>☀️ + โซลาร์ของเราจ่ายโหลดตรง (${kwpLabel})</b>` : '<b>☀️ โซลาร์ของเราจ่ายโหลดตรง (Direct)</b>',
+                        line: { shape: 'spline', color: '#22c55e', width: 2.0 },
+                        fill: hasExistPV ? 'tonexty' : 'tozeroy', fillcolor: 'rgba(34, 197, 94, 0.30)'
+                    },
+                    {
+                        x: times, y: c4_stored_top,
+                        mode: 'lines', name: '<b>🔋 โซลาร์เกินโหลด → ชาร์จเข้า BESS</b>',
+                        line: { shape: 'spline', color: '#f59e0b', width: 1.6, dash: 'dash' },
+                        fill: 'tonexty', fillcolor: 'rgba(245, 158, 11, 0.34)'
+                    },
+                    {
+                        x: times, y: c4_pot_top,
+                        mode: 'lines', name: '<b>⚡ ไฟโซลาร์ล้นตัดทิ้ง (Curtailment)</b>',
+                        line: { shape: 'spline', color: '#ef4444', width: 1.2, dash: 'dot' },
+                        fill: 'tonexty', fillcolor: 'rgba(239, 68, 68, 0.28)'
+                    }
+                ] : []),
+                {
+                    x: times, y: net_curve_bat,
+                    mode: 'lines', name: '<b>🔌 Net Load — เหลือซื้อไฟหลวง (Solar + BESS)</b>',
+                    line: { shape: 'spline', color: '#ff6d00', width: 2.8 }
+                },
+                {
+                    x: times, y: before_bess_net, customdata: bess_discharge_curve,
+                    mode: 'lines', name: '<b>🔻 BESS ปล่อยไฟตัดพีค (Peak Shaving)</b>',
+                    line: { shape: 'spline', color: 'rgba(233, 30, 99, 0.5)', width: 1, dash: 'dot' },
+                    fill: 'tonexty', fillcolor: 'rgba(168, 85, 247, 0.32)',
+                    hovertemplate: 'BESS Peak Shaved: %{customdata:.1f} kW<extra></extra>'
+                },
+                ...(hasExistPV ? [{
+                    x: times, y: exist_pv_curve,
+                    mode: 'lines', name: '<b>☀️ เส้นกราฟโซลาร์เดิม (Existing PV Curve)</b>',
+                    line: { shape: 'spline', color: '#0284c7', width: 2.1 }
+                }] : []),
+                ...(hasExistPV && showDesignedSolar ? [{
+                    x: times, y: solar_curve,
+                    mode: 'lines', name: `<b>☀️ เส้นกราฟโซลาร์ของเราเดี่ยว (${kwpLabel})</b>`,
+                    line: { shape: 'spline', color: '#4ade80', width: 1.7, dash: 'dot' }
+                }] : []),
+                ...(hasExistPV && siteCtx.loadIsNetImport ? [{
+                    x: times, y: load_curve,
+                    mode: 'lines', name: '<b>📉 โหลดหลังโซลาร์เดิม (ก่อนติดเรา)</b>',
+                    line: { shape: 'spline', color: '#94a3b8', width: 1.5, dash: 'dash' }
+                }] : []),
+                {
+                    x: times, y: gross_load_curve,
+                    mode: 'lines', name: hasExistPV ? '<b>🏭 Consumption — โหลดลูกค้าใช้จริง</b>' : '<b>🏭 Average Load — โหลดลูกค้า</b>',
+                    line: { shape: 'spline', color: 'black', width: 3 }
+                },
+                {
+                    x: times, y: soc_percent_curve,
+                    mode: 'lines', name: '<b>🔋 Battery SOC (%)</b>',
+                    line: { shape: 'spline', color: '#a855f7', width: 2.2, dash: 'dashdot' },
+                    yaxis: 'y2'
+                }
+            ];
+            Plotly.react('chart4', chart4Dynamic, LAYOUT_4(), PLOT_CONFIG);
 
             // Update Chart 6 (Battery operation): charge up, discharge down, SOC on y2
             const discharge_neg = bess_discharge_curve.map(v => -v);
             Plotly.restyle('chart6', { 'y': [bess_charge_curve] }, [0]);
             Plotly.restyle('chart6', { 'y': [discharge_neg] }, [1]);
             Plotly.restyle('chart6', { 'y': [soc_percent_curve] }, [2]);
-
-            // AC-coupling view: when NO new solar is being designed (System Size = 0 — e.g. adding a
-            // battery to an existing plant and charging it from the grid), hide the *designed* solar
-            // curves so charts 1/3/4 show only load + battery operation. The real historical solar
-            // data in chart-fusion is untouched; the BESS simulation still runs (grid-charged).
-            Plotly.restyle('chart1', { visible: showDesignedSolar }, [solarTraceIndex]);
-            Plotly.restyle('chart3', { visible: showDesignedSolar }, [1, 2]);
-
-            Plotly.restyle('chart4', { visible: showDesignedSolar }, [1, 2, 3]);
 
             // Chart 6 data labels: when & how much the battery charges / discharges
             const maxCharge = arrayMax(bess_charge_curve);
@@ -1126,27 +1401,37 @@
                 ]
             });
 
-            // Update Chart 5 (Comparison)
-            Plotly.restyle('chart5', { 'y': [load_curve] }, [0]);
-            Plotly.restyle('chart5', { 'y': [net_curve_no_bat] }, [1]);
-            Plotly.restyle('chart5', { 'y': [net_curve_bat] }, [2]);
+            // Update Chart 5 (Comparison) — includes Gross Consumption + Current Import (only if hasExistPV) + Solar Only + Solar+BESS
+            const chart5Dynamic = [
+                {
+                    x: times, y: gross_load_curve,
+                    mode: 'lines', name: hasExistPV ? '<b>🏭 โหลดลูกค้าใช้จริง (Consumption)</b>' : '<b>🏭 โหลดลูกค้า (Reference Load)</b>',
+                    line: { shape: 'spline', color: 'black', width: 2.2, dash: 'dot' }
+                },
+                ...(hasExistPV && siteCtx.loadIsNetImport ? [{
+                    x: times, y: load_curve,
+                    mode: 'lines', name: '<b>📉 โหลดหลังโซลาร์เดิม (ก่อนติดเรา)</b>',
+                    line: { shape: 'spline', color: '#94a3b8', width: 1.8, dash: 'dash' }
+                }] : []),
+                {
+                    x: times, y: net_curve_no_bat,
+                    mode: 'lines', name: '<b>🔌 Net Load (On-Grid Solar Only)</b>',
+                    line: { shape: 'spline', color: '#2196f3', width: 3 },
+                    fill: 'tozeroy', fillcolor: 'rgba(33, 150, 243, 0.10)'
+                },
+                {
+                    x: times, y: net_curve_bat,
+                    mode: 'lines', name: '<b>🔋 Net Load (Hybrid Solar + BESS)</b>',
+                    line: { shape: 'spline', color: '#22c55e', width: 3 },
+                    fill: 'tozeroy', fillcolor: 'rgba(34, 197, 94, 0.16)'
+                }
+            ];
+            Plotly.react('chart5', chart5Dynamic, LAYOUT_5(), PLOT_CONFIG);
+            const c5IdxSolar = (hasExistPV && siteCtx.loadIsNetImport) ? 2 : 1;
 
-            Plotly.relayout('chart3', {
-                annotations: [
-                    ...(curtailed_no_bat > 0 ? [{
-                        x: peakTimeNoBat, y: solar_curve[peakIdxNoBat],
-                        xref: 'x', yref: 'y',
-                        text: `⚡ Wasted Solar (${yearSolar ? 'Annual' : 'Average Day'})<br><b>${label_waste.toFixed(1)} kWh/Day</b><br><b>${label_waste_pct.toFixed(1)}% of generated</b>`,
-                        showarrow: true, arrowhead: 2, arrowcolor: '#e53935', ax: -90, ay: -70,
-                        bgcolor: 'rgba(255,235,235,0.9)', bordercolor: '#e53935', borderwidth: 1, font: { size: 13, color: '#c62828' }
-                    }] : []),
-                    peakAnn(times, net_curve_no_bat, 'Grid Peak', '#ff6d00', 35)
-                ]
-            });
-
-            // Region labels inside each coloured zone so customers understand the chart at a glance
+            // Region labels inside each coloured zone on Chart 4
             const idxAtHour = (hr) => { let best = 0, bd = Infinity; for (let i = 0; i < hours.length; i++) { const d = Math.abs(hours[i] - hr); if (d < bd) { bd = d; best = i; } } return best; };
-            const midBand = (i) => (load_curve[i] + net_curve_bat[i]) / 2;
+            const midBand = (i) => net_curve_bat[i] + bess_discharge_curve[i] * 0.5;
             const regionLabel = (i, y, text, color, bg) => ({ x: times[i], y, xref: 'x', yref: 'y', text, showarrow: false, align: 'center', bgcolor: bg, bordercolor: color, borderwidth: 1, borderpad: 4, font: { size: 11, color } });
             const iMid = idxAtHour(13);
             const maxDisch4 = arrayMax(bess_discharge_curve);
@@ -1167,39 +1452,37 @@
                 annotations: [
                     // 🟢 charging from surplus solar — only when there is real solar charging
                     ...((batCap > 0 && solar_charge_kwh_day > 0.1) ? [{
-                        x: peakTimeBess, y: solar_actual_bat[peakIdxBess] * 0.6,
+                        x: peakTimeBess, y: c4_stored_top[peakIdxBess] * 0.72,
                         xref: 'x', yref: 'y',
                         text: `🟢 <b>BESS Charge from Solar</b><br>⚡ Total <b>${label_solar_charge.toFixed(0)} kWh/Day</b><br><b>${label_solar_charge_pct.toFixed(1)}%</b> of generated solar`,
-                        showarrow: true, arrowhead: 2, arrowcolor: '#4caf50', ax: -55, ay: -30,
-                        bgcolor: 'rgba(235,255,235,0.92)', bordercolor: '#4caf50', borderwidth: 1, font: { size: 11, color: '#2e7d32' }
+                        showarrow: true, arrowhead: 2, arrowcolor: '#f59e0b', ax: -60, ay: -35,
+                        bgcolor: 'rgba(255,251,235,0.95)', bordercolor: '#f59e0b', borderwidth: 1, font: { size: 11, color: '#b45309' }
                     }] : []),
                     // 🔌 charging from grid during off-peak (AC coupling / arbitrage) — how much & at what price
                     ...((batCap > 0 && grid_charge_kwh_day > 0.1 && gridChargeIdx >= 0) ? [{
-                        x: times[gridChargeIdx], y: Math.max(load_curve[gridChargeIdx], gridChargeMax),
+                        x: times[gridChargeIdx], y: Math.max(gross_load_curve[gridChargeIdx], gridChargeMax),
                         xref: 'x', yref: 'y',
                         text: `🔌 <b>Grid Charge (Off-Peak)</b><br>⚡ Total <b>${label_grid_charge.toFixed(0)} kWh/Day</b><br>@ ${rate_off_peak.toFixed(2)} ฿/kWh`,
                         showarrow: true, arrowhead: 2, arrowcolor: '#8e24aa', ax: 0, ay: -50,
                         bgcolor: 'rgba(243,229,245,0.95)', bordercolor: '#8e24aa', borderwidth: 1, font: { size: 11, color: '#6a1b9a' }
                     }] : []),
                     // ⚡ curtailment — wasted solar when battery is full & solar > load
-                    // On the average day the battery can take all the surplus while the year still
-                    // spills, and then there is no point on the curve, so the box sits in the corner.
                     ...(label_waste_bat > 0.1 ? [{
                         ...(maxCurtailBat > 0.1
-                            ? { x: times[iCurtailBat], y: solar_actual_bat[iCurtailBat], xref: 'x', yref: 'y' }
+                            ? { x: times[iCurtailBat], y: c4_pot_top[iCurtailBat], xref: 'x', yref: 'y' }
                             : { x: 0.02, y: 0.95, xref: 'paper', yref: 'paper', xanchor: 'left' }),
                         text: `⚡ <b>Wasted Solar</b> (Full Battery · ${yearBat ? 'Annual' : 'Average Day'})<br>Total <b>${label_waste_bat.toFixed(0)} kWh/Day</b><br><b>${label_waste_bat_pct.toFixed(1)}%</b> of generated solar`,
                         showarrow: maxCurtailBat > 0.1, arrowhead: 2, arrowcolor: '#e53935', ax: 0, ay: -45,
                         bgcolor: 'rgba(255,235,235,0.95)', bordercolor: '#e53935', borderwidth: 1, font: { size: 11, color: '#c62828' }
                     }] : []),
-                    // ☀️ zone: solar directly serving load (midday) — sit low inside the blue solar area
-                    ...(showDesignedSolar ? [regionLabel(iMid, Math.max(20, load_curve[iMid] * 0.4), `☀️ Direct Solar<br><b>${label_direct.toFixed(0)} kWh/Day</b><br><b>${label_direct_pct.toFixed(1)}%</b> of generated solar`, '#0277bd', 'rgba(179,229,252,0.9)')] : []),
-                    // 🔋 zone: battery discharging (evening) — energy delivered, hours, and depth of discharge
+                    // ☀️ zone: solar directly serving load (midday)
+                    ...(showDesignedSolar ? [regionLabel(iMid, Math.max(20, (baseOld[iMid] + c4_direct_top[iMid]) * 0.5), `☀️ Direct Solar<br><b>${label_direct.toFixed(0)} kWh/Day</b><br><b>${label_direct_pct.toFixed(1)}%</b> of our solar`, '#15803d', 'rgba(220,252,231,0.92)')] : []),
+                    // 🔋 zone: battery discharging (evening)
                     ...(maxDisch4 > 0.1 ? [{
                         x: times[iDisch4], y: midBand(iDisch4), xref: 'x', yref: 'y',
                         text: `🔋 <b>BESS Discharge</b><br>⏱ ${dischWindow}<br>⚡ Total <b>${label_discharge.toFixed(0)} kWh/Day</b><br>🔻 DOD <b>${dod_pct.toFixed(0)}%</b> (Limit ${dod}%)`,
-                        showarrow: true, arrowhead: 2, arrowcolor: '#c2185b', ax: 50, ay: -60,
-                        bgcolor: 'rgba(248,187,208,0.95)', bordercolor: '#c2185b', borderwidth: 1, font: { size: 11, color: '#880e4f' }
+                        showarrow: true, arrowhead: 2, arrowcolor: '#9333ea', ax: 50, ay: -60,
+                        bgcolor: 'rgba(243,232,255,0.95)', bordercolor: '#9333ea', borderwidth: 1, font: { size: 11, color: '#6b21a8' }
                     }] : []),
                     peakAnn(times, net_curve_bat, 'Grid Peak', '#ff6d00', 35)
                 ]
@@ -1207,23 +1490,24 @@
 
             // Chart 5 data labels: peak grid draw before & after BESS
             setPeakAnnotations('chart5', [
-                { ann: peakAnn(times, net_curve_no_bat, 'Solar Only', '#2196f3', -35), traceIdx: 1 },
-                { ann: peakAnn(times, net_curve_bat, 'Solar + BESS', '#4caf50', 35), traceIdx: 2 }
+                { ann: peakAnn(times, net_curve_no_bat, 'Solar Only', '#2196f3', -35), traceIdx: c5IdxSolar },
+                { ann: peakAnn(times, net_curve_bat, 'Solar + BESS', '#22c55e', 35), traceIdx: c5IdxSolar + 1 }
             ]);
 
             // Lock chart1/3/4/5 to the SAME y-axis scale so they are visually comparable
             const yMaxShared = Math.ceil(Math.max(
-                arrayMax(load_curve), arrayMax(solar_curve),
+                arrayMax(gross_load_curve), arrayMax(load_curve),
+                arrayMax(solar_curve), arrayMax(combined_solar_curve),
                 arrayMax(net_curve_no_bat), arrayMax(net_curve_bat),
-                arrayMax(solar_actual_bat), arrayMax(solar_actual_no_bat)
-            ) * 1.15 / 50) * 50;
+                arrayMax(c3_our_pot_top), arrayMax(c4_pot_top)
+            ) * 1.15 / 50) * 50 || 100;
             ['chart1', 'chart3', 'chart4', 'chart5'].forEach(id =>
                 Plotly.relayout(id, { 'yaxis.range': [0, yMaxShared] }));
 
             if (data.default_pvgis && data.default_pvgis.length > 0) {
                 generatePVSystTable(kwp, invLimit, pr_float);
             }
-            if (lastNetLoadRenderData && !isBatchImporting) {
+            if (!isBatchImporting && (rawDataPoints.length > 0 || lastNetLoadRenderData || importedPVSystData)) {
                 renderImportedNetLoad(lastNetLoadRenderData);
             }
             renderFusionChart();
@@ -1387,7 +1671,12 @@
                     'plant-chart-energy', 'plant-chart-solar', 'plant-chart-grid',
                     'plant-chart-temp', 'plant-chart-finance', 'plant-chart-bess',
                     'plot-chart', 'plot-chart-2', 'plot-chart-3']
-                    .forEach(id => { try { Plotly.Plots.resize(id); } catch (e) { } });
+                    .forEach(id => {
+                        const el = document.getElementById(id);
+                        if (el && el.offsetParent !== null && el.data) {
+                            try { Promise.resolve(Plotly.Plots.resize(el)).catch(() => {}); } catch (e) { }
+                        }
+                    });
             }, 50);
         }
 
@@ -1811,140 +2100,148 @@
 
         function renderImportedNetLoad(_ignored) {
             updateNetLoadPeriodButtons();
-            // Plot straight from the RAW sheet data. plantReportData holds every column exactly as imported.
-            // importedNetLoadData is a pre-digested derivative (no Import column, wrong phase-1) → only a last resort.
             const hasRows = d => d && d.rows && d.rows.length;
-            let data = hasRows(plantReportData) ? plantReportData : (hasRows(importedNetLoadData) ? importedNetLoadData : null);
-            lastNetLoadRenderData = data;
-            if (!data) {
-                emptyImportedNetLoadChart('ยังไม่มีข้อมูลดิบ (plantReportData)<br>กรุณาอัพโหลดไฟล์ Plant Report ใหม่');
+            let rawSheet = hasRows(plantReportData) ? plantReportData : (hasRows(importedNetLoadData) ? importedNetLoadData : null);
+            lastNetLoadRenderData = rawSheet;
+
+            const hasAnyLoad = (rawDataPoints && rawDataPoints.length > 0) || !!rawSheet;
+            if (!hasAnyLoad) {
+                emptyImportedNetLoadChart('ยังไม่มีข้อมูลโหลด — กรุณาอัพโหลดไฟล์ข้อมูลโหลดเพื่อดูการครอบคลุมโหลด');
                 return;
             }
 
-            const headers = [...new Set([
-                ...(data.headers || []),
-                ...((data.rows || []).flatMap(r => Object.keys(r.vals || {})))
-            ])];
-            const rows = data.rows || [];
-            const norm = h => String(h || '').toLowerCase().replace(/\s+/g, ' ').trim();
-            const compact = h => norm(h).replace(/[^a-z0-9]/g, '');
-            const findHeader = predicate => headers.find(h => predicate(norm(h)));
-            const consumptionCol = headers.find(h => compact(h) === 'consumptionkwh')
-                || findHeader(h => h.includes('consumption') && !h.includes('self-consumption'));
-            const inverterYieldCols = headers.filter(h => {
-                const n = norm(h);
-                return compact(h) === 'inverteryieldkwh' || (n.includes('inverter') && n.includes('yield'));
-            });
+            const siteCtx = getExistingSiteContext();
+            const hasExistPV = siteCtx.hasExistingSolar;
+            const x = times.slice();
+            const grossLoad = siteCtx.grossLoad;
+            const existPv = siteCtx.existingSolar;
+            const existCov = siteCtx.existingCov;
+            const remainLoad = siteCtx.remainingLoad;
 
-            const phase1Col = inverterYieldCols.find(h => /phase\s*1|phase1|ph\s*1|\bp1\b/i.test(h)) || inverterYieldCols[0];
-            // Import (kWh) = current remaining load AFTER existing Phase 1 solar — the baseline we analyse for Phase 2
-            const importCol = headers.find(h => compact(h) === 'importkwh')
-                || findHeader(h => h.includes('import') && h.includes('kwh'))
-                || findHeader(h => h.includes('import'));
-
-            if (!importCol && !consumptionCol) {
-                emptyImportedNetLoadChart('ไม่พบคอลัมน์ที่ต้องใช้<br>ต้องมี <b>Import (kWh)</b> หรือ <b>Consumption (kWh)</b> ในไฟล์ที่อัพโหลด');
-                return;
-            }
-
-            // Designed Solar Phase 2 model — SAME (ideal) solar model as the main dashboard charts
-            // (chart1/3/4/5), so every chart in the app is consistent.
             const designedKwp = parseFloat(document.getElementById('kwpInput').value) || 0;
             const designedInvLimit = parseFloat(document.getElementById('invInput').value) || 0;
             const isUsingPVSyst = (activeSolarSource === 'pvsyst' || activeSolarSource === 'compare') && importedPVSystData;
-            const designedSolarAtHour = (hour) => {
+            const kwpEstimated = !!importedPVSystData && !importedPVSystReport && activeSolarSource !== 'formula';
+            const kwpLabel = `${kwpEstimated ? '≈ ' : ''}${designedKwp.toLocaleString('en-US')} kWp`;
+            const showDesignedSolar = !!isUsingPVSyst || designedKwp > 0;
+
+            const WEEKDAY_INDEX = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+            const ourSolar = x.map((slot, i) => {
+                const hour = hours[i];
                 if (isUsingPVSyst) {
+                    const dayLabel = slot.includes(' ') ? slot.split(' ')[0] : null;
+                    const wd = dayLabel != null ? WEEKDAY_INDEX[dayLabel] : null;
+                    const profile = (wd != null && importedPVSystData.weekdayHourlyProfiles)
+                        ? importedPVSystData.weekdayHourlyProfiles[wd]
+                        : importedPVSystData.hourlyMeanProfile;
                     const hFloor = Math.floor(hour) % 24;
-                    const dc = importedPVSystData.hourlyMeanProfile[hFloor] || 0;
+                    const hNext = (hFloor + 1) % 24;
+                    const frac = hour - Math.floor(hour);
+                    const dc = (profile[hFloor] || 0) * (1 - frac) + (profile[hNext] || 0) * frac;
                     return designedInvLimit > 0 ? Math.min(dc, designedInvLimit) : dc;
                 }
-                // was still the old half-sine after the PVGIS switch, so this chart
-                // disagreed with chart 1 about the designed array's hourly output
                 if (designedKwp <= 0) return 0;
                 const dc = designedKwp * solarPerKwpAtHour(hour);
                 return designedInvLimit > 0 ? Math.min(dc, designedInvLimit) : dc;
-            };
-
-            const groups = {};
-            const overall = {};
-            rows.forEach(r => {
-                const d = new Date(r.time);
-                if (isNaN(d.getTime())) return;
-                const clock = `${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}`;
-                const slot = profileSlotLabel(d, clock);
-                const month = `${d.getFullYear()}-${(d.getMonth() + 1).toString().padStart(2, '0')}`;
-                // Raw values straight from the sheet — no derived logic
-                const consumptionVal = consumptionCol ? Number(r.vals[consumptionCol] ?? 0) : 0;
-                const phase1Val = phase1Col ? Number(r.vals[phase1Col] ?? 0) : 0;
-                const importVal = importCol ? Number(r.vals[importCol] ?? 0) : 0;
-                const phase2Val = designedSolarAtHour(timeSlotToHour(slot));
-                const netVal = importVal - phase2Val; // Import (raw) − Designed Phase 2
-
-                if (!groups[month]) groups[month] = {};
-                if (!groups[month][slot]) groups[month][slot] = { consumption: 0, phase1: 0, import: 0, phase2: 0, net: 0, count: 0 };
-                groups[month][slot].consumption += consumptionVal;
-                groups[month][slot].phase1 += phase1Val;
-                groups[month][slot].import += importVal;
-                groups[month][slot].phase2 += phase2Val;
-                groups[month][slot].net += netVal;
-                groups[month][slot].count += 1;
-
-                if (!overall[slot]) overall[slot] = { consumption: 0, phase1: 0, import: 0, phase2: 0, net: 0, count: 0 };
-                overall[slot].consumption += consumptionVal;
-                overall[slot].phase1 += phase1Val;
-                overall[slot].import += importVal;
-                overall[slot].phase2 += phase2Val;
-                overall[slot].net += netVal;
-                overall[slot].count += 1;
             });
 
-            const x = Object.keys(overall).sort(sortProfileSlots);
-            const avgSeries = (bucket, key) => x.map(slot => {
-                const item = bucket[slot];
-                return item && item.count ? item[key] / item.count : 0;
-            });
-            const consumption = avgSeries(overall, 'consumption');
-            const phase1 = avgSeries(overall, 'phase1');
-            const importLoad = avgSeries(overall, 'import');
-            const phase2 = avgSeries(overall, 'phase2');
-            const netLoad = avgSeries(overall, 'net');
+            // Zero-export physics: our new solar serves remaining load first; excess above load is curtailed (never negative grid import)
+            const baseOld = hasExistPV ? existCov : new Array(x.length).fill(0);
+            const ourUsed = ourSolar.map((s, i) => Math.min(s, remainLoad[i]));
+            const finalNetLoad = remainLoad.map((rem, i) => Math.max(0, rem - ourUsed[i]));
+            const stackedUsedTop = ourUsed.map((u, i) => baseOld[i] + u);
+            const stackedPotTop = ourSolar.map((s, i) => Math.max(stackedUsedTop[i], baseOld[i] + s));
 
-            const traces = [
-                // Context: original load before any solar
-                ...(consumptionCol ? [{ x, y: consumption, type: 'scatter', mode: 'lines', name: '<b>Consumption — โหลดเดิม (ก่อนโซลาร์)</b>', line: { shape: 'spline', color: '#2c3e50', width: 1.5, dash: 'dot' } }] : []),
-                // Context: existing Phase 1 solar production
-                ...(phase1Col ? [{ x, y: phase1, type: 'scatter', mode: 'lines', name: '<b>Solar Phase 1 (Inverter Yield)</b>', line: { shape: 'spline', color: '#f9a825', width: 1.5, dash: 'dot' } }] : []),
-                // Baseline for Phase 2: current remaining load (Import)
-                { x, y: importLoad, type: 'scatter', mode: 'lines', name: '<b>Import — โหลดคงเหลือปัจจุบัน (หลัง Phase 1)</b>', line: { shape: 'spline', color: '#1565c0', width: 2.5 } },
-                // New designed Phase 2 solar
-                { x, y: phase2, type: 'scatter', mode: 'lines', name: `<b>Designed Solar Phase 2 (${designedKwp} kWp)</b>`, line: { shape: 'spline', color: '#43a047', width: 2, dash: 'dash' } },
-                // Result: net grid load after Phase 2
-                {
-                    x, y: netLoad, type: 'scatter', mode: 'lines', name: '<b>Net Load — หลังติด Phase 2</b>',
-                    line: { shape: 'spline', color: '#ff6d00', width: 3 },
-                    fill: 'tozeroy', fillcolor: 'rgba(255, 109, 0, 0.16)'
-                },
-                ...Object.keys(groups).sort().map(month => ({
+            // Optional monthly Net Load comparison traces (legendonly)
+            const monthNames = Object.keys(data.months || {}).sort();
+            const monthNetTraces = (!monthsAreSolar && monthNames.length > 0)
+                ? monthNames.map(month => ({
                     x,
-                    y: avgSeries(groups[month], 'net'),
+                    y: (data.months[month] || []).map((mRem, i) => Math.max(0, mRem - ourSolar[i])),
                     type: 'scatter',
                     mode: 'lines',
                     name: `Net Load - ${month}`,
                     line: { shape: 'spline', width: 1.5 },
                     visible: 'legendonly'
                 }))
+                : [];
+
+            const traces = [
+                ...(hasExistPV ? [{
+                    x, y: existCov, type: 'scatter', mode: 'lines',
+                    name: '<b>☀️ ชั้นที่ 1: โซลาร์เดิมช่วยครอบโหลด (Existing Solar)</b>',
+                    line: { shape: 'spline', color: '#38bdf8', width: 1.5 },
+                    fill: 'tozeroy', fillcolor: 'rgba(56, 189, 248, 0.32)'
+                }] : []),
+                ...(showDesignedSolar ? [
+                    {
+                        x, y: stackedUsedTop, type: 'scatter', mode: 'lines',
+                        name: hasExistPV
+                            ? `<b>☀️ ชั้นที่ 2: + โซลาร์ของเราครอบโหลดเพิ่ม (${kwpLabel})</b>`
+                            : `<b>☀️ โซลาร์ของเราช่วยครอบโหลด (${kwpLabel})</b>`,
+                        line: { shape: 'spline', color: '#22c55e', width: 2.3 },
+                        fill: hasExistPV ? 'tonexty' : 'tozeroy', fillcolor: 'rgba(34, 197, 94, 0.34)'
+                    },
+                    {
+                        x, y: stackedPotTop, type: 'scatter', mode: 'lines',
+                        name: '<b>⚡ ไฟโซลาร์เกินโหลด (Zero-Export Surplus)</b>',
+                        line: { shape: 'spline', color: '#ef4444', width: 1.3, dash: 'dash' },
+                        fill: 'tonexty', fillcolor: 'rgba(239, 68, 68, 0.28)'
+                    }
+                ] : []),
+                ...(hasExistPV ? [{
+                    x, y: existPv, type: 'scatter', mode: 'lines',
+                    name: '<b>☀️ เส้นกราฟโซลาร์เดิม (Existing PV Curve)</b>',
+                    line: { shape: 'spline', color: '#0284c7', width: 2.2 }
+                }] : []),
+                ...(hasExistPV && showDesignedSolar ? [{
+                    x, y: ourSolar, type: 'scatter', mode: 'lines',
+                    name: `<b>☀️ เส้นกราฟโซลาร์ของเราเดี่ยว (${kwpLabel})</b>`,
+                    line: { shape: 'spline', color: '#4ade80', width: 1.8, dash: 'dot' }
+                }] : []),
+                ...(hasExistPV && siteCtx.loadIsNetImport ? [{
+                    x, y: remainLoad, type: 'scatter', mode: 'lines',
+                    name: '<b>📉 โหลดหลังโซลาร์เดิม (ก่อนติดเรา)</b>',
+                    line: { shape: 'spline', color: '#94a3b8', width: 1.7, dash: 'dash' }
+                }] : []),
+                {
+                    x, y: grossLoad, type: 'scatter', mode: 'lines',
+                    name: hasExistPV ? '<b>🏭 Consumption — โหลดลูกค้าใช้จริง</b>' : '<b>🏭 Customer Load — โหลดลูกค้า</b>',
+                    line: { shape: 'spline', color: 'black', width: 3 }
+                },
+                {
+                    x, y: finalNetLoad, type: 'scatter', mode: 'lines',
+                    name: '<b>🔌 Net Load — โหลดคงเหลือซื้อไฟหลวง (หลังติดระบบเรา)</b>',
+                    line: { shape: 'spline', color: '#ff6d00', width: 3 }
+                },
+                ...monthNetTraces
             ];
 
             const layout = LAYOUT_7();
             const periodLabel = netLoadPeriod.charAt(0).toUpperCase() + netLoadPeriod.slice(1);
-            const solarSourceLabel = isUsingPVSyst ? 'PVSyst Simulation E_Grid' : `Designed Solar (${designedKwp} kWp)`;
-            // baseLabel was referenced here but never declared, so drawing this chart threw
-            // a ReferenceError. The baseline is whichever column the net load was built from.
-            const baseLabel = importCol || consumptionCol || 'Load';
-            layout.title = chartTitle('Imported Net Load', `${periodLabel} average · Net Load = ${baseLabel} − ${solarSourceLabel}`);
+            const dt = (hours.length > 1) ? Math.abs(hours[1] - hours[0]) : 1;
+            const daysDiv = netLoadPeriod === 'weekly' ? 7 : 1;
+            const sumKwh = arr => arr.reduce((s, v) => s + v * dt, 0) / daysDiv;
+            const totLoadDay = sumKwh(grossLoad);
+            const existCovDay = sumKwh(baseOld);
+            const ourUsedDay = sumKwh(ourUsed);
+            const finalNetDay = sumKwh(finalNetLoad);
+            const pctOld = totLoadDay > 0 ? (existCovDay / totLoadDay * 100).toFixed(1) : '0.0';
+            const pctTotal = totLoadDay > 0 ? (((existCovDay + ourUsedDay) / totLoadDay) * 100).toFixed(1) : '0.0';
+
+            const subSummary = hasExistPV
+                ? `${periodLabel} Avg · โหลดรวม ${totLoadDay.toFixed(0)} kWh/วัน → โซลาร์เดิมครอบ ${pctOld}% → บวกโซลาร์เราครอบรวม ${pctTotal}% (เหลือซื้อไฟ ${finalNetDay.toFixed(0)} kWh/วัน)`
+                : `${periodLabel} Avg · โหลดลูกค้า ${totLoadDay.toFixed(0)} kWh/วัน → โซลาร์เราครอบโหลด ${pctTotal}% (เหลือซื้อไฟ ${finalNetDay.toFixed(0)} kWh/วัน)`;
+            layout.title = chartTitle(
+                hasExistPV ? '📊 Layered Load & Solar Coverage — โซลาร์เดิม + โซลาร์ของเรา vs โหลดลูกค้า' : '📊 Load & Solar Coverage — โซลาร์ของเรา vs โหลดลูกค้า',
+                subSummary
+            );
             layout.xaxis.type = 'category';
             layout.xaxis.categoryorder = 'array';
             layout.xaxis.categoryarray = x;
+            layout.yaxis.title = { text: '⚡ Power (kW)', font: { size: 13 } };
+            const yMax7 = Math.ceil(Math.max(arrayMax(grossLoad), arrayMax(stackedPotTop), arrayMax(finalNetLoad)) * 1.15 / 50) * 50 || 100;
+            layout.yaxis.range = [0, yMax7];
             var chart7TickConfig = buildTimeTickConfig(x, netLoadPeriod);
             Object.assign(layout.xaxis, chart7TickConfig);
             layout.annotations = [];
@@ -1953,16 +2250,43 @@
 
         // Setup Traces
         const traces = [];
-        traces.push({ x: times, y: data.overall_mean, mode: 'lines', name: '<b>Overall Avg Load</b>', line: { shape: 'spline', color: 'black', width: 4 } });
+        traces.push({ x: times, y: data.overall_mean, mode: 'lines', name: '<b>🏭 Customer Load — โหลดลูกค้า</b>', line: { shape: 'spline', color: 'black', width: 3.5 } });
         Object.keys(data.months).forEach(m => {
             traces.push({ x: times, y: data.months[m], mode: 'lines', name: `${monthsAreSolar ? 'Solar' : 'Avg Load'} - ${m}`, line: { shape: 'spline', width: 2 }, visible: 'legendonly' });
+        });
+
+        remainLoadTraceIndex = traces.length;
+        traces.push({
+            x: times, y: Array(times.length).fill(0),
+            mode: 'lines', name: '<b>📉 โหลดหลังโซลาร์เดิม (ก่อนติดเรา)</b>',
+            line: { shape: 'spline', color: '#94a3b8', width: 1.8, dash: 'dash' },
+            visible: false
+        });
+
+        existSolarTraceIndex = traces.length;
+        traces.push({
+            x: times, y: Array(times.length).fill(0),
+            mode: 'lines', name: '<b>☀️ โซลาร์เดิม (Existing Solar)</b>',
+            line: { shape: 'spline', color: '#0284c7', width: 2.3 },
+            fill: 'tozeroy', fillcolor: 'rgba(56, 189, 248, 0.25)',
+            visible: false
+        });
+
+        // Straight after the existing solar, so its fill is the layer our system adds on top
+        combinedSolarTraceIndex = traces.length;
+        traces.push({
+            x: times, y: Array(times.length).fill(0),
+            mode: 'lines', name: '<b>☀️ โซลาร์รวม [เดิม + ของเรา]</b>',
+            line: { shape: 'spline', color: '#22c55e', width: 2.8, dash: 'solid' },
+            fill: 'tonexty', fillcolor: 'rgba(34, 197, 94, 0.22)',
+            visible: false
         });
 
         let solarTraceIndex = traces.length;
         traces.push({
             x: times, y: Array(times.length).fill(0),
-            mode: 'lines', name: `<b>Solar Gen</b>`, line: { shape: 'spline', color: '#4fc3f7', width: 3, dash: 'dot' },
-            fill: 'tozeroy', fillcolor: 'rgba(79, 195, 247, 0.25)'
+            mode: 'lines', name: `<b>☀️ โซลาร์ของเรา</b>`, line: { shape: 'spline', color: '#22c55e', width: 3, dash: 'dot' },
+            fill: 'tozeroy', fillcolor: 'rgba(34, 197, 94, 0.24)'
         });
 
         compareTraceIndex = traces.length;
@@ -1973,7 +2297,7 @@
         });
 
         Plotly.newPlot('chart1', traces, LAYOUT_1(), PLOT_CONFIG);
-        emptyImportedNetLoadChart('ยังไม่มีข้อมูล Import สำหรับ Net Load<br>กรุณาอัพโหลดไฟล์ Plant Report ในแท็บ 💰 การเงิน');
+        emptyImportedNetLoadChart('ยังไม่มีข้อมูลโหลด — กรุณาอัพโหลดไฟล์ข้อมูลโหลดในแท็บ 01 Input Data');
 
         // Chart 3: Net Load with clipping trace
         const chart3Traces = [
@@ -2113,6 +2437,13 @@
                     })),
                     plantReportData: serializeReportData(plantReportData),
                     importedNetLoadData: serializeReportData(importedNetLoadData),
+                    fusionLoadIsGrid: !!fusionLoadIsGrid,
+                    fusionSolarData: (fusionSolarData && fusionSolarData.times && fusionSolarData.times.length > 0) ? {
+                        times: fusionSolarData.times.map(t => t instanceof Date ? t.toISOString() : new Date(t).toISOString()),
+                        activePower: fusionSolarData.activePower,
+                        consumption: fusionSolarData.consumption,
+                        gridPower: fusionSolarData.gridPower
+                    } : null,
                     importedPVSystData: importedPVSystData ? {
                         meta: importedPVSystData.meta,
                         totalPoints: importedPVSystData.totalPoints,
@@ -2171,6 +2502,15 @@
                 }));
                 plantReportData = deserializeReportData(payload.plantReportData);
                 importedNetLoadData = deserializeReportData(payload.importedNetLoadData);
+                fusionLoadIsGrid = !!payload.fusionLoadIsGrid;
+                if (payload.fusionSolarData && payload.fusionSolarData.times) {
+                    fusionSolarData = {
+                        times: payload.fusionSolarData.times.map(t => new Date(t)),
+                        activePower: payload.fusionSolarData.activePower || [],
+                        consumption: payload.fusionSolarData.consumption || [],
+                        gridPower: payload.fusionSolarData.gridPower || []
+                    };
+                }
                 lastUploadedFiles = (payload.fileNames || []).map(name => ({ name }));
                 lastAmpConversion = payload.ampConversion || null;
                 if (lastAmpConversion) {
@@ -3552,6 +3892,17 @@
                             fusionLoadIsGrid = true;
                         }
 
+                        // A file with consumption and existing solar but no grid import: the load
+                        // still to be served is what is left after that solar. Sizing and savings
+                        // against the gross figure would count the same kWh twice.
+                        const siteCols = existingSolarColumns(ampasHeaders);
+                        if (!isFusionFile && siteCols.consumption && siteCols.solar.includes(ampasHeaders[loadColIdx])) {
+                            loadColIdx = ampasHeaders.indexOf(siteCols.consumption); // 'Active power' is the inverter here, not the load
+                        }
+                        const existingPvIdxs = (!isFusionFile && ampasHeaders[loadColIdx] === siteCols.consumption)
+                            ? siteCols.solar.map(h => ampasHeaders.indexOf(h))
+                            : [];
+
                         // Parse data rows
                         const ampasRows = [];
                         for (let r = headerRowIdx + 1; r < grid.length; r++) {
@@ -3585,6 +3936,10 @@
                             // grid demand can't be negative, so clamp export to 0. (Export is still
                             // shown signed in the FusionSolar chart + Battery Analysis.)
                             if (isFusionFile && !isNaN(kwVal)) kwVal = Math.max(0, kwVal);
+                            if (existingPvIdxs.length && !isNaN(kwVal)) {
+                                const pv = existingPvIdxs.reduce((sum, c) => sum + Math.max(0, parseFloat(row[c]) || 0), 0);
+                                kwVal = Math.max(0, kwVal - pv);
+                            }
                             if (dt && !isNaN(dt.getTime())) {
                                 if (isFusionFile) {
                                     const activeVal = fusionActiveIdx !== -1 ? parseFloat(row[fusionActiveIdx]) : 0;
@@ -4932,6 +5287,7 @@
                 📄 File: <span style="font-family: monospace; font-size: 11px;">${fileNames}</span><br>
                 📅 Data Period: <b>${minDate}</b> to <b>${maxDate}</b> (${points.length.toLocaleString()} rows)<br>
                 📊 Resolution: <b>${time_strs.length === 24 ? 'Hourly' : (time_strs.length === 96 ? '15-Minute' : 'Custom (' + time_strs.length + ' points)')}</b>
+                ${getExistingSiteContext().hasExistingSolar ? '<br>☀️ พบโซลาร์เดิมในไฟล์ — คำนวณโซลาร์ของเราจากโหลดที่เหลือหลังหักโซลาร์เดิมแล้ว' : ''}
                 ${lastAmpConversion ? `<br>⚡ แปลงจากกระแส <b>${lastAmpConversion.channels.join(' / ')}</b> เป็น kW ที่ <b>${lastAmpConversion.voltage} V</b>, PF <b>${lastAmpConversion.pf}</b>` + (lastAmpConversion.partialSkipped ? ` · ข้าม ${lastAmpConversion.partialSkipped} แถวที่เฟสไม่ครบ` : '') : ''}
             `;
         }
@@ -5327,20 +5683,46 @@
 
 
         function replotCharts() {
-            // Re-generate traces for Chart 1
+            // Re-generate traces for Chart 1 (including auto-hidden Existing Solar & Remaining Load placeholders)
             const traces1 = [];
-            traces1.push({ x: times, y: data.overall_mean, mode: 'lines', name: '<b>Overall Avg Load</b>', line: { shape: 'spline', color: 'black', width: 4 } });
+            traces1.push({ x: times, y: data.overall_mean, mode: 'lines', name: '<b>🏭 Customer Load — โหลดลูกค้า</b>', line: { shape: 'spline', color: 'black', width: 3.5 } });
             Object.keys(data.months).forEach(m => {
                 traces1.push({ x: times, y: data.months[m], mode: 'lines', name: `${monthsAreSolar ? 'Solar' : 'Avg Load'} - ${m}`, line: { shape: 'spline', width: 2 }, visible: 'legendonly' });
             });
 
-            // Placeholder trace for solar curve (to be restyled by updateDashboard)
+            remainLoadTraceIndex = traces1.length;
             traces1.push({
                 x: times, y: Array(times.length).fill(0),
-                mode: 'lines', name: `<b>Solar Gen</b>`, line: { shape: 'spline', color: '#4fc3f7', width: 3, dash: 'dot' },
-                fill: 'tozeroy', fillcolor: 'rgba(79, 195, 247, 0.25)'
+                mode: 'lines', name: '<b>📉 โหลดหลังโซลาร์เดิม (ก่อนติดเรา)</b>',
+                line: { shape: 'spline', color: '#94a3b8', width: 1.8, dash: 'dash' },
+                visible: false
             });
-            solarTraceIndex = traces1.length - 1;
+
+            existSolarTraceIndex = traces1.length;
+            traces1.push({
+                x: times, y: Array(times.length).fill(0),
+                mode: 'lines', name: '<b>☀️ โซลาร์เดิม (Existing Solar)</b>',
+                line: { shape: 'spline', color: '#0284c7', width: 2.3 },
+                fill: 'tozeroy', fillcolor: 'rgba(56, 189, 248, 0.25)',
+                visible: false
+            });
+
+            // Straight after the existing solar, so its fill is the layer our system adds on top
+            combinedSolarTraceIndex = traces1.length;
+            traces1.push({
+                x: times, y: Array(times.length).fill(0),
+                mode: 'lines', name: '<b>☀️ โซลาร์รวม [เดิม + ของเรา]</b>',
+                line: { shape: 'spline', color: '#22c55e', width: 2.8, dash: 'solid' },
+                fill: 'tonexty', fillcolor: 'rgba(34, 197, 94, 0.22)',
+                visible: false
+            });
+
+            solarTraceIndex = traces1.length;
+            traces1.push({
+                x: times, y: Array(times.length).fill(0),
+                mode: 'lines', name: `<b>☀️ โซลาร์ของเรา</b>`, line: { shape: 'spline', color: '#22c55e', width: 3, dash: 'dot' },
+                fill: 'tozeroy', fillcolor: 'rgba(34, 197, 94, 0.24)'
+            });
 
             traces1.push({
                 x: times, y: Array(times.length).fill(0),
